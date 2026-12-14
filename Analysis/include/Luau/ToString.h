@@ -48,6 +48,7 @@ struct ToStringOptions
     bool hideTableAliasExpansions = false;        // If true, all table aliases will not be expanded
     bool useQuestionMarks = true;                 // If true, use a postfix ? for options, else write them out as unions that include nil.
     bool ignoreSyntheticName = false;             // If true, ignore synthetic names on table types.
+    bool hideTableNames = false;                  // If true, tables are written out in full instead of by their alias or synthetic name
     size_t maxTableLength = size_t(FInt::LuauTableTypeMaximumStringifierLength); // Only applied to TableTypes
     size_t maxTypeLength = size_t(FInt::LuauTypeMaximumStringifierLength);
     size_t compositeTypesSingleLineLimit = 5; // The number of type elements permitted on a single line when printing type unions/intersections

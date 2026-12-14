@@ -751,7 +751,7 @@ struct TypeStringifier
             return stringify(*ttv.boundTo);
 
         // if hide table alias expansions are enabled and there is a name found for the table, use it
-        bool showName = !state.exhaustive || state.opts.hideTableAliasExpansions;
+        bool showName = (!state.exhaustive || state.opts.hideTableAliasExpansions) && !state.opts.hideTableNames;
 
         if (showName)
         {
@@ -778,7 +778,7 @@ struct TypeStringifier
             }
         }
 
-        if (!state.exhaustive && !state.ignoreSyntheticName)
+        if (!state.exhaustive && !state.ignoreSyntheticName && !state.opts.hideTableNames)
         {
             if (ttv.syntheticName)
             {
@@ -891,7 +891,7 @@ struct TypeStringifier
 
     void operator()(TypeId ty, const MetatableType& mtv)
     {
-        if (!state.exhaustive && mtv.syntheticName)
+        if (!state.exhaustive && !state.opts.hideTableNames && mtv.syntheticName)
         {
             state.emitAndRecordSpan(*mtv.syntheticName, ty);
             return;
@@ -1532,13 +1532,13 @@ ToStringResult toStringDetailed(TypeId ty, ToStringOptions& opts)
     std::set<TypeId> cycles;
     std::set<TypePackId> cycleTPs;
 
-    findCyclicTypes(cycles, cycleTPs, ty, opts.exhaustive);
+    findCyclicTypes(cycles, cycleTPs, ty, opts.exhaustive || opts.hideTableNames);
 
-    assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
+    assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive || opts.hideTableNames);
 
     TypeStringifier tvs{state};
 
-    if (!opts.exhaustive)
+    if (!opts.exhaustive && !opts.hideTableNames)
     {
         if (state.ignoreSyntheticName)
         {
@@ -1664,9 +1664,9 @@ ToStringResult toStringDetailed(TypePackId tp, ToStringOptions& opts)
     std::set<TypeId> cycles;
     std::set<TypePackId> cycleTPs;
 
-    findCyclicTypes(cycles, cycleTPs, tp, opts.exhaustive);
+    findCyclicTypes(cycles, cycleTPs, tp, opts.exhaustive || opts.hideTableNames);
 
-    assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive);
+    assignCycleNames(cycles, cycleTPs, state.cycleNames, state.cycleTpNames, opts.exhaustive || opts.hideTableNames);
 
     TypeStringifier tvs{state};
 
