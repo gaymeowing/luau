@@ -13,6 +13,7 @@ using namespace Luau;
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_DYNAMIC_FASTINT(LuauTypeFunctionSerdeIterationLimit)
 LUAU_FASTFLAG(LuauEZAddBuiltins)
+LUAU_FASTFLAG(LuauUdtfUseSolverTypes)
 
 TEST_SUITE_BEGIN("UserDefinedTypeFunctionTests");
 
@@ -742,7 +743,11 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_table_serialization_works")
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
     REQUIRE(tm);
-    CHECK(toString(tm->givenType) == "{ [string]: number, boolean: boolean, number: number }");
+    // Arguments returned unchanged are the argument's type, so they keep its name
+    if (FFlag::LuauUdtfUseSolverTypes)
+        CHECK(toString(tm->givenType) == "type_being_serialized");
+    else
+        CHECK(toString(tm->givenType) == "{ [string]: number, boolean: boolean, number: number }");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_newtable_can_do_readonly_or_writeonly_types")
@@ -3171,6 +3176,13 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_serialize_iteration_limit_null_deref")
         local function ok(idx: pass<Complex>): Complex return idx end
     )");
 
+    // Types aren't serialized when type functions use solver types, so there's no complexity limit to reach
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        LUAU_REQUIRE_NO_ERRORS(result);
+        return;
+    }
+
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK("Complexity limit reached when passing a type to a type function" == toString(result.errors[0]));
 }
@@ -3197,6 +3209,13 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_type_alias_call_serialize_null_deref")
 
         local function ok(idx: apply<number>): Big<number> return idx end
     )");
+
+    // Types aren't serialized when type functions use solver types, so there's no complexity limit to reach
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        LUAU_REQUIRE_NO_ERRORS(result);
+        return;
+    }
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK(
@@ -3228,6 +3247,13 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_env_alias_serialize_null_deref")
         local function ok(idx: use_alias<>): Alias return idx end
     )");
 
+    // Types aren't serialized when type functions use solver types, so there's no complexity limit to reach
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        LUAU_REQUIRE_NO_ERRORS(result);
+        return;
+    }
+
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK("'use_alias' type function: returned a non-type value" == toString(result.errors[0]));
 }
@@ -3239,14 +3265,11 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_deep_copy_iteration_limit_null_deref")
 
     CheckResult result = check(R"(
         type function copy_complex(arg)
+            -- more tables than the iteration limit allows to be copied
             local t = types.newtable()
-            t:setproperty(types.singleton("a"), types.number)
-            t:setproperty(types.singleton("b"), types.string)
-            t:setproperty(types.singleton("c"), types.boolean)
-            t:setproperty(types.singleton("d"), types.buffer)
-            t:setproperty(types.singleton("e"), types.thread)
-            t:setproperty(types.singleton("f"), types.newtable())
-            t:setproperty(types.singleton("g"), types.newfunction())
+            for i = 1, 20 do
+                t:setproperty(types.singleton(`p{i}`), types.newtable())
+            end
             local c = types.copy(t)
             return c
         end
@@ -3256,9 +3279,50 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_deep_copy_iteration_limit_null_deref")
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK(
-        "'copy_complex' type function errored at runtime: copy_complex:11: types.copy: complexity limit reached during type copy" ==
+        "'copy_complex' type function errored at runtime: copy_complex:8: types.copy: complexity limit reached during type copy" ==
         toString(result.errors[0])
     );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_deep_copy_doesnt_count_shared_types_towards_iteration_limit")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+    ScopedFastInt serdeLimit{DFInt::LuauTypeFunctionSerdeIterationLimit, 10};
+
+    CheckResult result = check(R"(
+        type function copy_shared()
+            local shared = {
+                types.number,
+                types.string,
+                types.boolean,
+                types.any,
+                types.unknown,
+                types.never,
+                types.singleton(true),
+                types.singleton("a"),
+                types.generic("T"),
+            }
+
+            -- more shared types than the iteration limit, which aren't copied so they don't count towards it
+            local t = types.newtable()
+            for i = 1, 40 do
+                t:setproperty(types.singleton(`p{i}`), shared[i % #shared + 1])
+            end
+
+            local c = types.copy(t)
+            for i = 1, 40 do
+                local key = types.singleton(`p{i}`)
+                assert(rawequal(c:readproperty(key), t:readproperty(key)))
+            end
+
+            return types.number
+        end
+
+        type T = copy_shared<>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_areequal_stack_overflow_on_deep_types")
@@ -3619,11 +3683,17 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_tostring")
     )");
     LUAU_REQUIRE_ERROR_COUNT(1, results);
 
-    CHECK_EQ(
-        toString(results.errors[0]),
-        "'foo' type function errored at runtime: foo:3: { [number]: string, read absoluteHina: true, t: t1 }"
-        " where t1 = { [number]: string, read absoluteHina: true, t: t1 }"
-    );
+    if (FFlag::LuauUdtfUseSolverTypes)
+        CHECK_EQ(
+            toString(results.errors[0]),
+            "'foo' type function errored at runtime: foo:3: t1 where t1 = { [number]: string, read absoluteHina: true, t: t1 }"
+        );
+    else
+        CHECK_EQ(
+            toString(results.errors[0]),
+            "'foo' type function errored at runtime: foo:3: { [number]: string, read absoluteHina: true, t: t1 }"
+            " where t1 = { [number]: string, read absoluteHina: true, t: t1 }"
+        );
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "error_handling_pcall")
@@ -3704,6 +3774,857 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "error_when_serializing_environment_but_not_a
     // TODO: This probably *should* error, as we cannot include `Foobar` as
     // part of the environment as an unserializable type (error).
     LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_singletons_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function get_connect(signal)
+            local props = signal:properties()
+            local connect = props[types.singleton("Connect")]
+            assert(connect, "Connect key not found")
+
+            assert(rawequal(types.singleton("a"), types.singleton("a")))
+            assert(rawequal(types.singleton(true), types.singleton(true)))
+            assert(not rawequal(types.singleton(true), types.singleton(false)))
+            assert(rawequal(types.singleton(nil), types.singleton(nil)))
+            assert(rawequal(types.copy(types.singleton("a")), types.singleton("a")))
+
+            return connect.read
+        end
+
+        type Signal = { Connect: (number) -> (), Fire: (number) -> () }
+        local x: get_connect<Signal> = function(n: number) end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_primitives_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_prims(t)
+            local seen = {
+                [types.number] = true,
+                [types.string] = true,
+                [types.any] = true,
+                [types.unknown] = true,
+                [types.never] = true
+            }
+
+            for key, prop in t:properties() do
+                if key:value() ~= "opt" then
+                    assert(seen[prop.read], "primitive userdata was not reused")
+                end
+            end
+
+            local components = t:readproperty(types.singleton("opt")):components()
+            assert(rawequal(components[1], types.string) or rawequal(components[2], types.string))
+
+            return types.number
+        end
+
+        type T = check_prims<{ a: number, b: string, c: any, d: unknown, e: never, opt: string? }>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(ExternTypeFixture, "udtf_extern_types_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_parent(child, base)
+            assert(rawequal(child:readparent(), base), "extern type instance was not reused")
+            assert(rawequal(types.copy(base), base))
+            return base
+        end
+
+        local function ok(idx: check_parent<ChildClass, BaseClass>): BaseClass return idx end
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_tables_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused(arg: type)
+            local key = types.singleton("inner")
+            local inner = types.newtable()
+            local meta = types.newtable()
+            local index = types.newtable()
+            local outer = types.newtable({ [key] = inner }, { index = index, readresult = inner, writeresult = inner }, meta)
+
+            assert(rawequal(outer:readproperty(key), inner))
+            assert(rawequal(outer:writeproperty(key), inner))
+            assert(rawequal(outer:properties()[key].read, inner))
+            assert(rawequal(outer:properties()[key].write, inner))
+            assert(rawequal((outer:indexer() :: any).writeresult, inner))
+            assert(rawequal((outer:indexer() :: any).readresult, inner))
+            assert(rawequal((outer:indexer() :: any).index, index))
+            assert(rawequal(outer:metatable(), meta))
+
+            return types.number
+        end
+
+        type T = check_reused<{ inner: { a: number }, [string]: { b: number } }>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_functions_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused(arg: type)
+            local param = types.newtable()
+            local ret = types.newtable()
+            local fn = types.newfunction({ head = { param }, tail = param }, { head = { ret } })
+
+            assert(rawequal((fn:parameters().head :: any)[1], param))
+            assert(rawequal(fn:parameters().tail, param))
+            assert(rawequal((fn:returns().head :: any)[1], ret))
+
+            return types.number
+        end
+
+        type T = check_reused<({ a: number }) -> { b: number }>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_generics_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused(arg: type)
+            local generic = types.generic("T")
+            local fn = types.newfunction({ head = { generic } }, { head = { generic } }, { generic })
+
+            assert(rawequal(fn:generics()[1], generic))
+            assert(rawequal((fn:parameters().head :: any)[1], generic))
+            assert(rawequal((fn:returns().head :: any)[1], generic))
+
+            return types.number
+        end
+
+        type T = check_reused<<T>(T) -> T>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_unions_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused(arg: type)
+            local a = types.newtable()
+            local b = types.newtable()
+            local union = types.unionof(a, b)
+
+            assert(rawequal(union:components()[1], a))
+            assert(rawequal(union:components()[2], b))
+
+            assert(rawequal(arg:components()[1], arg:components()[1]))
+
+            return types.number
+        end
+
+        type T = check_reused<{ a: number } | { b: string }>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_intersections_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused(arg: type)
+            local a = types.newtable()
+            local b = types.newtable()
+            local intersection = types.intersectionof(a, b)
+
+            assert(rawequal(intersection:components()[1], a))
+            assert(rawequal(intersection:components()[2], b))
+
+            assert(rawequal(arg:components()[1], arg:components()[1]))
+
+            return types.number
+        end
+
+        type T = check_reused<{ a: number } & { b: string }>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_negations_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused()
+            local inner = types.unionof(types.string, types.number)
+            local negation = types.negationof(inner)
+
+            assert(rawequal(negation:inner(), inner))
+
+            return types.number
+        end
+
+        type T = check_reused<>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_generic_packs_reuse_type_instances")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_reused(arg: type)
+            local pack = types.generic("T", true)
+            local fn = types.newfunction({ tail = pack }, { tail = pack }, { pack })
+
+            assert(rawequal(fn:generics()[1], pack))
+            assert(rawequal(fn:parameters().tail, pack))
+            assert(rawequal(fn:returns().tail, pack))
+
+            return types.number
+        end
+
+        type T = check_reused<<T...>(T...) -> T...>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_argument_mutations_are_private")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type T = { x: number }
+
+        type function add_z(a, b, c)
+            a:setproperty(types.singleton("z"), types.string)
+
+            return types.newtable({
+                [types.singleton("a")] = a,
+                [types.singleton("b")] = b,
+                [types.singleton("cInner")] = c:readproperty(types.singleton("inner")) :: type,
+                [types.singleton("c")] = c,
+            })
+        end
+
+        local _: add_z<T, T, { inner: T }> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(
+        toString(tm->wantedType, {true}),
+        "{ a: { x: number, z: string }, b: { x: number }, c: { inner: { x: number } }, cInner: { x: number } }"
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_properties_with_the_same_type_share_mutations")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type T = { x: number }
+
+        type function two_keys(t)
+            local a = t:readproperty(types.singleton("a")) :: type
+            a:setproperty(types.singleton("added"), types.boolean)
+            return t
+        end
+
+        local _: two_keys<{ a: T, b: T }> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(toString(tm->wantedType, {true}), "{ a: { added: boolean, x: number }, b: { added: boolean, x: number } }");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_readproperty_and_writeproperty_return_the_property_type")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function xd(x)
+            x:readproperty(types.singleton("next")):setproperty(types.singleton("lol"), types.number)
+            x:writeproperty(types.singleton("next")):setproperty(types.singleton("written"), types.boolean)
+            return x
+        end
+
+        local _: xd<{ next: { lol: string } }> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(toString(tm->wantedType, {true}), "{ next: { lol: number, written: boolean } }");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_created_table_types_are_mutated_in_place")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function build()
+            local key = types.singleton("inner")
+            local inner = types.newtable()
+            local outer = types.newtable({ [key] = inner })
+
+            inner:setproperty(types.singleton("a"), types.number)
+            return outer
+        end
+
+        local _: build<> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(toString(tm->wantedType, {true}), "{ inner: { a: number } }");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_children_of_created_table_types_are_mutated_in_place")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function build()
+            local key = types.singleton("inner")
+            local inner = types.newtable({ [types.singleton("a")] = types.number })
+            local outer = types.newtable({ [key] = inner })
+
+            local read = outer:readproperty(key) :: type
+            read:setproperty(types.singleton("b"), types.string)
+
+            return types.newtable({
+                [types.singleton("inner")] = inner,
+                [types.singleton("outer")] = outer,
+            })
+        end
+
+        local _: build<> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(toString(tm->wantedType, {true}), "{ inner: { a: number, b: string }, outer: { inner: { a: number, b: string } } }");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_unionof_and_intersectionof_with_one_component_return_the_component")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function build(arg)
+            assert(rawequal(types.unionof(arg), arg))
+            assert(rawequal(types.unionof(types.never, arg), arg))
+            assert(rawequal(types.intersectionof(arg), arg))
+            assert(rawequal(types.intersectionof(types.unknown, arg), arg))
+            types.unionof(arg):setproperty(types.singleton("b"), types.string)
+            return arg
+        end
+
+        local _: build<{ a: number }> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(toString(tm->wantedType, {true}), "{ a: number, b: string }");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_copies_are_mutated_in_place")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function build(arg)
+            local copy = types.copy(arg)
+            copy:setproperty(types.singleton("b"), types.string)
+            copy:setproperty(types.singleton("c"), types.boolean)
+
+            return types.newtable({
+                [types.singleton("arg")] = arg,
+                [types.singleton("copy")] = copy,
+            })
+        end
+
+        local _: build<{ a: number }> = 1
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+    CHECK_EQ(toString(tm->wantedType, {true}), "{ arg: { a: number }, copy: { a: number, b: string, c: boolean } }");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_children_of_type_aliases_stay_frozen")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type Config = { inner: { a: number } }
+
+        type function add_b()
+            local inner = Config:readproperty(types.singleton("inner"))
+            inner:setproperty(types.singleton("b"), types.string)
+            return inner
+        end
+
+        type T = add_b<>
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(
+        toString(result.errors[0]) ==
+        R"('add_b' type function errored at runtime: add_b:6: type.setproperty: cannot be called to mutate a frozen type, use `types.copy` to make a copy)"
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_singletons_are_cached")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_cached(arg)
+            assert(rawequal(types.singleton("a"), arg))
+
+            return types.number
+        end
+
+        type T = check_cached<"a">
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_optional_types_are_cached")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function check_cached()
+            local a = types.singleton("a")
+
+            assert(rawequal(types.optional(types.number), types.optional(types.number)))
+            assert(rawequal(types.optional(types.unionof(a, types.number)), types.optional(types.unionof(a, types.number))))
+
+            return types.number
+        end
+
+        type T = check_cached<>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_properties_keep_documentation_until_their_types_change")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type a = {
+            -- documentation
+            h: "lol",
+            nested: { inner: { x: number } },
+            method: (number) -> (),
+        }
+
+        type function identity(t)
+            return t
+        end
+
+        type function setProperty(t)
+            t:setproperty(types.singleton("h"), types.singleton("lol"))
+            return t
+        end
+
+        type function setReadProperty(t)
+            t:setreadproperty(types.singleton("h"), types.singleton("lol"))
+            return t
+        end
+
+        type function addGenericMethod(t)
+            local T = types.generic("T")
+            t:setproperty(types.singleton("generic"), types.newfunction({ head = { T } }, { head = { T } }, { T }))
+            return t
+        end
+
+        type function mutateNested(t)
+            t:readproperty(types.singleton("nested")):readproperty(types.singleton("inner")):setproperty(types.singleton("y"), types.number)
+            return t
+        end
+
+        type function mutateMethod(t)
+            t:readproperty(types.singleton("method")):setgenerics({ types.generic("T") })
+            return t
+        end
+
+        type function mutateCopy(t)
+            local copy = types.copy(t)
+            local nested = copy:readproperty(types.singleton("nested"))
+            assert(nested)
+            nested:setproperty(types.singleton("y"), types.number)
+            return copy
+        end
+
+        type b1 = identity<a>
+        type b2 = setProperty<a>
+        type b3 = setReadProperty<a>
+        type b4 = addGenericMethod<a>
+        type b5 = mutateNested<a>
+        type b6 = mutateMethod<a>
+        type b7 = mutateCopy<a>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    auto documented = [&](const char* alias, const char* prop)
+    {
+        const TableType* tt = get<TableType>(follow(requireTypeAlias(alias)));
+        REQUIRE(tt);
+        CHECK(tt->definitionModuleName == "MainModule");
+        auto it = tt->props.find(prop);
+        REQUIRE(it != tt->props.end());
+        return it->second.typeLocation.has_value();
+    };
+
+    CHECK(documented("b1", "h"));
+    CHECK(!documented("b2", "h"));
+    CHECK(!documented("b3", "h"));
+    CHECK(documented("b4", "h"));
+    CHECK(documented("b4", "method"));
+
+    CHECK(documented("b5", "h"));
+    CHECK(!documented("b5", "nested"));
+    CHECK(documented("b6", "nested"));
+    CHECK(!documented("b6", "method"));
+    CHECK(documented("b7", "h"));
+    CHECK(!documented("b7", "nested"));
+
+    const TableType* nested = get<TableType>(follow(get<TableType>(follow(requireTypeAlias("b5")))->props.at("nested").readTy.value()));
+    REQUIRE(nested);
+    CHECK(!nested->props.at("inner").typeLocation);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_properties_stay_deprecated_until_their_types_change")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type function setGetn(t)
+            t:setproperty(types.singleton("getn"), types.number)
+            return t
+        end
+
+        type T = setGetn<typeof(table)>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    const TableType* tt = get<TableType>(follow(requireTypeAlias("T")));
+    REQUIRE(tt);
+
+    const Property& getn = tt->props.at("getn");
+    CHECK(!getn.deprecated);
+    CHECK(getn.deprecatedSuggestion.empty());
+    CHECK(!getn.documentationSymbol);
+
+    const Property& foreach = tt->props.at("foreach");
+    CHECK(foreach.deprecated);
+    CHECK(foreach.documentationSymbol);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_mutating_argument_functions_copies_them_without_their_documentation")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        -- documentation
+        local function documented(x: number): string
+            return ""
+        end
+
+        @deprecated
+        local function old(x: number): string
+            return ""
+        end
+
+        type F = { documented: typeof(documented), old: typeof(old), other: number }
+
+        type function setParameters(t)
+            t:readproperty(types.singleton("documented")):setparameters({ types.string })
+            t:readproperty(types.singleton("old")):setparameters({ types.string })
+            return t
+        end
+
+        type function setReturns(t)
+            t:readproperty(types.singleton("documented")):setreturns({ types.number })
+            t:readproperty(types.singleton("old")):setreturns({ types.number })
+            return t
+        end
+
+        type function setGenerics(t)
+            t:readproperty(types.singleton("documented")):setgenerics({ types.generic("T") })
+            t:readproperty(types.singleton("old")):setgenerics({ types.generic("T") })
+            return t
+        end
+
+        -- the generic function means the result is rebuilt, which keeps the documentation of the functions left as they were
+        type function setOther(t)
+            local T = types.generic("T")
+            t:setproperty(types.singleton("other"), types.newfunction({ head = { T } }, { head = { T } }, { T }))
+            return t
+        end
+
+        type P = setParameters<F>
+        type R = setReturns<F>
+        type G = setGenerics<F>
+        type O = setOther<F>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    auto function = [&](const char* alias, const char* prop)
+    {
+        const TableType* tt = get<TableType>(follow(requireTypeAlias(alias)));
+        REQUIRE(tt);
+        const FunctionType* ft = get<FunctionType>(follow(tt->props.at(prop).readTy.value()));
+        REQUIRE(ft);
+        return ft;
+    };
+
+    // The solver's functions are left as they were
+    CHECK_EQ("{ documented: (number) -> string, old: (number) -> string, other: number }", toString(requireTypeAlias("F"), {true}));
+    CHECK_EQ("{ documented: (string) -> string, old: (string) -> string, other: number }", toString(requireTypeAlias("P"), {true}));
+    CHECK_EQ("{ documented: (number) -> number, old: (number) -> number, other: number }", toString(requireTypeAlias("R"), {true}));
+    CHECK_EQ("{ documented: <T>(number) -> string, old: <T>(number) -> string, other: number }", toString(requireTypeAlias("G"), {true}));
+    CHECK_EQ("{ documented: (number) -> string, old: (number) -> string, other: <T>(T) -> T }", toString(requireTypeAlias("O"), {true}));
+
+    for (const char* alias : {"F", "O"})
+    {
+        CHECK(function(alias, "documented")->definition);
+        CHECK(function(alias, "old")->isDeprecatedFunction);
+        CHECK(function(alias, "old")->deprecatedInfo);
+    }
+
+    for (const char* alias : {"P", "R", "G"})
+    {
+        CHECK(!function(alias, "documented")->definition);
+        CHECK(!function(alias, "old")->isDeprecatedFunction);
+        CHECK(!function(alias, "old")->deprecatedInfo);
+    }
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_mutating_a_recursive_argument_updates_its_cycle")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type Node = { value: number, next: Node? }
+
+        type function addExtra(t)
+            t:setproperty(types.singleton("extra"), types.string)
+
+            local found = false
+            for _, component in t:readproperty(types.singleton("next")):components() do
+                if component:is("table") then
+                    assert(rawequal(component, t))
+                    assert(component:readproperty(types.singleton("extra")))
+                    found = true
+                end
+            end
+
+            assert(found)
+            return t
+        end
+
+        type R = addExtra<Node>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+
+    const TableType* node = get<TableType>(follow(requireTypeAlias("Node")));
+    REQUIRE(node);
+    CHECK(!node->props.count("extra"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_mutating_argument_types_through_different_paths")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type Leaf = { x: number }
+        type T = { m1: { leaf: Leaf }, m2: { leaf: Leaf } }
+
+        type function mutate(t)
+            local m1 = t:readproperty(types.singleton("m1"))
+            local leaf = t:readproperty(types.singleton("m2")):readproperty(types.singleton("leaf"))
+
+            m1:setproperty(types.singleton("z"), types.boolean)
+            leaf:setproperty(types.singleton("a"), types.number)
+            leaf:setproperty(types.singleton("b"), types.string)
+
+            assert(rawequal(m1:readproperty(types.singleton("leaf")), leaf))
+            return t
+        end
+
+        type R = mutate<T>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ(
+        "{ m1: { leaf: { a: number, b: string, x: number }, z: boolean }, m2: { leaf: { a: number, b: string, x: number } } }",
+        toString(requireTypeAlias("R"), {true})
+    );
+    CHECK_EQ("{ x: number }", toString(requireTypeAlias("Leaf"), {true}));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_argument_types_stored_in_copies_see_later_mutations")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type T = { a: { x: number }, b: { y: number } }
+
+        type function mutate(t)
+            local a: any = t:readproperty(types.singleton("a"))
+            local b: any = t:readproperty(types.singleton("b"))
+
+            a:setproperty(types.singleton("b"), b)
+            b:setproperty(types.singleton("z"), types.string)
+
+            local stored = t:readproperty(types.singleton("a")):readproperty(types.singleton("b"))
+            assert(rawequal(stored, b))
+            assert(stored:readproperty(types.singleton("z")))
+            return t
+        end
+
+        type R = mutate<T>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("{ a: { b: { y: number, z: string }, x: number }, b: { y: number, z: string } }", toString(requireTypeAlias("R"), {true}));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_argument_copies_with_metatables_see_later_mutations")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type T = { inner: { x: number } }
+
+        type function mutate(t)
+            local inner = t:readproperty(types.singleton("inner"))
+
+            t:setmetatable(types.newtable())
+            inner:setproperty(types.singleton("y"), types.string)
+
+            assert(t:readproperty(types.singleton("inner")):readproperty(types.singleton("y")))
+            return t
+        end
+
+        type R = mutate<T>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("{ x: number }", toString(follow(get<TableType>(follow(requireTypeAlias("T")))->props.at("inner").readTy.value()), {true}));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_copies_of_functions_keep_their_hidden_variadic_tails")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+    ScopedFastFlag useSolverTypes{FFlag::LuauUdtfUseSolverTypes, true};
+
+    CheckResult result = check(R"(
+        type Config = { x: number }
+
+        local function apply(config: Config): Config
+            return config
+        end
+
+        type T = { config: Config, apply: typeof(apply) }
+
+        -- the function refers to the config, so it's copied when the config is
+        type function addY(t)
+            t:readproperty(types.singleton("config")):setproperty(types.singleton("y"), types.string)
+            return t
+        end
+
+        -- copies of types private to the call are made as soon as they're copied
+        type function addYThenCopy(t)
+            t:readproperty(types.singleton("config")):setproperty(types.singleton("y"), types.string)
+            return types.copy(t)
+        end
+
+        type A = addY<T>
+        type C = addYThenCopy<T>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    for (const char* alias : {"A", "C"})
+    {
+        CHECK_EQ(
+            "{ apply: ({ x: number, y: string }) -> { x: number, y: string }, config: { x: number, y: string } }",
+            toString(requireTypeAlias(alias), {true})
+        );
+    }
 }
 
 TEST_SUITE_END();

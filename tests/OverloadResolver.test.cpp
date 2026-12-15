@@ -20,7 +20,7 @@ struct OverloadResolverFixture : Fixture
     Normalizer normalizer{arena, getBuiltins(), NotNull{&sharedState}, !FFlag::DebugLuauForceOldSolver ? SolverMode::New : SolverMode::Old};
     InternalErrorReporter iceReporter;
     TypeCheckLimits limits;
-    TypeFunctionRuntime typeFunctionRuntime{NotNull{&iceReporter}, NotNull{&limits}};
+    TypeFunctionRuntime typeFunctionRuntime{getBuiltins(), NotNull{&iceReporter}, NotNull{&limits}};
     Scope rootScope{getBuiltins()->emptyTypePack};
     Location callLocation;
 

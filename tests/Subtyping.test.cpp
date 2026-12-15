@@ -74,7 +74,7 @@ struct SubtypeFixture : Fixture
     UnifierSharedState sharedState{&ice};
     Normalizer normalizer{&arena, getBuiltins(), NotNull{&sharedState}, !FFlag::DebugLuauForceOldSolver ? SolverMode::New : SolverMode::Old};
     TypeCheckLimits limits;
-    TypeFunctionRuntime typeFunctionRuntime{NotNull{&iceReporter}, NotNull{&limits}};
+    TypeFunctionRuntime typeFunctionRuntime{getBuiltins(), NotNull{&iceReporter}, NotNull{&limits}};
 
     ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 

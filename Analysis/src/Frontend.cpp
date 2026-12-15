@@ -1466,7 +1466,7 @@ void Frontend::checkSCCBuildQueueItem(BuildQueueItem& item)
     unifierState.counters.iterationLimit = typeCheckLimits.unifierIterationLimit.value_or(FInt::LuauTypeInferIterationLimit);
 
     Normalizer normalizer{scc->sharedArena.get(), builtinTypes, NotNull{&unifierState}, SolverMode::New};
-    TypeFunctionRuntime typeFunctionRuntime{NotNull{&iceHandler}, NotNull{&typeCheckLimits}};
+    TypeFunctionRuntime typeFunctionRuntime{builtinTypes, NotNull{&iceHandler}, NotNull{&typeCheckLimits}};
     typeFunctionRuntime.allowEvaluation = true;
 
     // Per-module ConstraintGenerator data for this SCC that needs to be preserved for later use in the ConstraintSolver
@@ -2313,7 +2313,7 @@ ModulePtr check(
     unifierState.counters.iterationLimit = limits.unifierIterationLimit.value_or(FInt::LuauTypeInferIterationLimit);
 
     Normalizer normalizer{module->internalTypes.get(), builtinTypes, NotNull{&unifierState}, SolverMode::New};
-    TypeFunctionRuntime typeFunctionRuntime{iceHandler, NotNull{&limits}};
+    TypeFunctionRuntime typeFunctionRuntime{builtinTypes, iceHandler, NotNull{&limits}};
 
     typeFunctionRuntime.allowEvaluation = true;
 
@@ -2957,7 +2957,7 @@ TypeId Frontend::parseType(
 
     Normalizer normalizer{arena, builtinTypes, NotNull{&unifierState}, SolverMode::New};
 
-    TypeFunctionRuntime typeFunctionRuntime{iceHandler, NotNull{&limits}};
+    TypeFunctionRuntime typeFunctionRuntime{builtinTypes, iceHandler, NotNull{&limits}};
     typeFunctionRuntime.allowEvaluation = true;
 
     NullModuleResolver moduleResolver;

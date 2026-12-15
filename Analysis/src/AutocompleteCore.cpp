@@ -198,7 +198,7 @@ static bool checkTypeMatch(
     {
         TypeCheckLimits limits;
         TypeFunctionRuntime typeFunctionRuntime{
-            NotNull{&iceReporter}, NotNull{&limits}
+            builtinTypes, NotNull{&iceReporter}, NotNull{&limits}
         }; // TODO: maybe subtyping checks should not invoke user-defined type function runtime
 
         unifierState.counters.recursionLimit = FInt::LuauTypeInferRecursionLimit;

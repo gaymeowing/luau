@@ -1038,7 +1038,7 @@ FragmentTypeCheckResult typecheckFragment_(
     Normalizer normalizer{incrementalModule->internalTypes.get(), frontend.builtinTypes, NotNull{&unifierState}, SolverMode::New};
 
     /// User defined type functions runtime
-    TypeFunctionRuntime typeFunctionRuntime(iceHandler, NotNull{&limits});
+    TypeFunctionRuntime typeFunctionRuntime(frontend.builtinTypes, iceHandler, NotNull{&limits});
 
     Subtyping subtyping{
         frontend.builtinTypes, NotNull{incrementalModule->internalTypes.get()}, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, iceHandler

@@ -1763,7 +1763,7 @@ struct TFFixture
     UnifierSharedState unifierState{&ice};
     Normalizer normalizer{arena, getBuiltins(), NotNull{&unifierState}, SolverMode::New};
     TypeCheckLimits limits;
-    TypeFunctionRuntime runtime{NotNull{&ice}, NotNull{&limits}};
+    TypeFunctionRuntime runtime{getBuiltins(), NotNull{&ice}, NotNull{&limits}};
     Subtyping subtyping{getBuiltins(), arena, NotNull{&normalizer}, NotNull{&runtime}, NotNull{&ice}};
 
     BuiltinTypeFunctions builtinTypeFunctions;

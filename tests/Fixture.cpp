@@ -828,7 +828,7 @@ bool IsSubtypeFixture::isSubtype(TypeId a, TypeId b)
     {
         TypeArena arena;
         TypeCheckLimits limits;
-        TypeFunctionRuntime typeFunctionRuntime{NotNull{&ice}, NotNull{&limits}};
+        TypeFunctionRuntime typeFunctionRuntime{NotNull{builtinTypes}, NotNull{&ice}, NotNull{&limits}};
 
         Subtyping subtyping{NotNull{builtinTypes}, NotNull{&arena}, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, NotNull{&ice}};
         return subtyping.isSubtype(a, b, scope).isSubtype;

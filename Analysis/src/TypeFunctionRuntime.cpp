@@ -9,10 +9,15 @@
 #include "Luau/ParseResult.h"
 #include "Luau/Compiler.h"
 #include "Luau/DenseHash.h"
+#include "Luau/HashUtil.h"
+#include "Luau/SmallVector.h"
 #include "Luau/StringUtils.h"
+#include "Luau/Subtyping.h"
 #include "Luau/Type.h"
+#include "Luau/TypeArena.h"
 #include "Luau/TypeFunction.h"
 #include "Luau/TypeFunctionRuntimeBuilder.h"
+#include "Luau/TypePack.h"
 #include "Luau/RecursionCounter.h"
 #include "Luau/ToString.h"
 
@@ -21,11 +26,13 @@
 
 #include <optional>
 #include <set>
+#include <string.h>
 #include <vector>
 
 LUAU_FASTINTVARIABLE(DebugLuauTypeFunctionRuntimeHeapLimit, 0)
 
 LUAU_DYNAMIC_FASTINT(LuauTypeFunctionSerdeIterationLimit)
+LUAU_FASTFLAGVARIABLE(LuauUdtfUseSolverTypes)
 
 namespace Luau
 {
@@ -42,8 +49,9 @@ LuauTempThreadPopper::~LuauTempThreadPopper()
 
 static void dummyStateClose(lua_State*) {}
 
-TypeFunctionRuntime::TypeFunctionRuntime(NotNull<InternalErrorReporter> ice, NotNull<TypeCheckLimits> limits)
-    : ice(ice)
+TypeFunctionRuntime::TypeFunctionRuntime(NotNull<BuiltinTypes> builtinTypes, NotNull<InternalErrorReporter> ice, NotNull<TypeCheckLimits> limits)
+    : builtinTypes(builtinTypes)
+    , ice(ice)
     , limits(limits)
     , state(nullptr, dummyStateClose)
 {
@@ -385,8 +393,1795 @@ void allocTypeUserData(lua_State* L, TypeFunctionTypeVariant type, bool frozen)
     const_cast<TypeFunctionType*>(*ptr)->frozen = frozen;
 }
 
+// Builtin types, canonical string singletons and cached optional types
+constexpr uint32_t kGlobalView = 0;
+// Extern types, which are always frozen, as are their children
+constexpr uint32_t kExternView = 1;x
+
+size_t TypeIdVectorHash::operator()(const std::vector<TypeId>& types) const
+{
+    size_t seed = types.size();
+
+    for (TypeId ty : types)
+        hashCombine(seed, DenseHashPointer()(ty));
+
+    return seed;
+}
+
+// Unnamed generics used to be serialized with a name made from their index
+static std::string genericName(bool explicitName, const std::string& name, int index)
+{
+    return explicitName ? name : format("g%d", index);
+}
+
+static TypeHandleState& getTypeHandleState(lua_State* L)
+{
+    return getTypeFunctionRuntime(L)->handleState;
+}
+
+enum class TypeTag
+{
+    Nil,
+    Boolean,
+    Number,
+    String,
+    Thread,
+    Buffer,
+    Unknown,
+    Never,
+    Any,
+    Singleton,
+    Negation,
+    Union,
+    Intersection,
+    Table,
+    Function,
+    Extern,
+    Generic,
+};
+
+static const char* const kTypeTagNames[] = {
+    "nil",
+    "boolean",
+    "number",
+    "string",
+    "thread",
+    "buffer",
+    "unknown",
+    "never",
+    "any",
+    "singleton",
+    "negation",
+    "union",
+    "intersection",
+    "table",
+    "function",
+    "extern",
+    "generic",
+};
+
+enum class TypeField
+{
+    Read,
+    Write,
+    Index,
+    ReadResult,
+    WriteResult,
+    Result,
+    Head,
+    Tail,
+};
+
+static const char* const kTypeFieldNames[] = {
+    "read",
+    "write",
+    "index",
+    "readresult",
+    "writeresult",
+    "result",
+    "head",
+    "tail",
+};
+
+// Tags and fields are pushed very often, so their strings are interned once when the runtime is set up
+static void pushTypeTag(lua_State* L, TypeHandleState& s, TypeTag tag)
+{
+    lua_getref(L, s.tagStrings[size_t(tag)]);
+}
+
+// Sets a field of the table below the value on top of the stack
+static void setTypeField(lua_State* L, TypeHandleState& s, TypeField field)
+{
+    lua_getref(L, s.fieldStrings[size_t(field)]);
+    lua_insert(L, -2);
+    lua_rawset(L, -3);
+}
+
+// Pushes a field of a table, which can have metamethods
+static void getTypeField(lua_State* L, TypeHandleState& s, int idx, TypeField field)
+{
+    idx = lua_absindex(L, idx);
+    lua_getref(L, s.fieldStrings[size_t(field)]);
+    lua_gettable(L, idx);
+}
+
+static TypeHandle* getTypeHandle(lua_State* L, int idx)
+{
+    return static_cast<TypeHandle*>(luaL_checkudatatagged(L, idx, kTypeUserdataTag));
+}
+
+[[noreturn]] static void errorUnsupportedByTypeFunctions(lua_State* L, TypeId ty)
+{
+    std::string message = toString(TypeFunctionError{Location{}, UnsupportedType{ty}});
+    luaL_error(L, "%s", message.c_str());
+}
+
+bool isSupportedByTypeFunctions(TypeId ty)
+{
+    if (auto pt = get<PrimitiveType>(ty))
+    {
+        switch (pt->type)
+        {
+        case PrimitiveType::NilType:
+        case PrimitiveType::Boolean:
+        case PrimitiveType::Number:
+        case PrimitiveType::String:
+        case PrimitiveType::Thread:
+        case PrimitiveType::Buffer:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    if (auto st = get<SingletonType>(ty))
+        return get<BooleanSingleton>(st) || get<StringSingleton>(st);
+
+    return get<UnknownType>(ty) || get<NeverType>(ty) || get<AnyType>(ty) || get<UnionType>(ty) || get<IntersectionType>(ty) ||
+           get<NegationType>(ty) || get<TableType>(ty) || get<MetatableType>(ty) || get<FunctionType>(ty) || get<ExternType>(ty) ||
+           get<GenericType>(ty);
+}
+
+bool isSupportedByTypeFunctions(TypePackId tp)
+{
+    return get<TypePack>(tp) || get<VariadicTypePack>(tp) || get<GenericTypePack>(tp);
+}
+
+template<typename F, typename G>
+static void forEachChildSlot(TypeId ty, F&& onType, G&& onPack)
+{
+    if (TableType* tt = getMutable<TableType>(ty))
+    {
+        for (auto& [_, prop] : tt->props)
+        {
+            if (prop.readTy)
+                onType(*prop.readTy);
+
+            if (prop.writeTy)
+                onType(*prop.writeTy);
+        }
+
+        if (tt->indexer)
+        {
+            onType(tt->indexer->indexType);
+            onType(tt->indexer->indexResultType);
+        }
+    }
+    else if (MetatableType* mt = getMutable<MetatableType>(ty))
+    {
+        onType(mt->table);
+        onType(mt->metatable);
+    }
+    else if (UnionType* ut = getMutable<UnionType>(ty))
+    {
+        for (TypeId& option : ut->options)
+            onType(option);
+    }
+    else if (IntersectionType* it = getMutable<IntersectionType>(ty))
+    {
+        for (TypeId& part : it->parts)
+            onType(part);
+    }
+    else if (NegationType* nt = getMutable<NegationType>(ty))
+        onType(nt->ty);
+    else if (FunctionType* ft = getMutable<FunctionType>(ty))
+    {
+        for (TypeId& generic : ft->generics)
+            onType(generic);
+
+        onPack(ft->argTypes);
+        onPack(ft->retTypes);
+    }
+}
+
+// Finds the first type that type functions can't use, without entering extern types as their children are checked when they're reached
+static std::optional<TypeFunctionError> findUnsupportedByTypeFunctions(TypeId root)
+{
+    DenseHashSet<const void*> seen;
+    std::vector<TypeId> types{follow(root)};
+    std::vector<TypePackId> packs;
+
+    auto pushType = [&](TypeId ty)
+    {
+        ty = follow(ty);
+
+        if (!seen.contains(ty))
+        {
+            seen.insert(ty);
+            types.push_back(ty);
+        }
+    };
+
+    auto pushPack = [&](TypePackId tp)
+    {
+        tp = follow(tp);
+
+        if (!seen.contains(tp))
+        {
+            seen.insert(tp);
+            packs.push_back(tp);
+        }
+    };
+
+    seen.insert(types.back());
+
+    while (!types.empty() || !packs.empty())
+    {
+        if (!packs.empty())
+        {
+            TypePackId tp = packs.back();
+            packs.pop_back();
+
+            if (!isSupportedByTypeFunctions(tp))
+                return TypeFunctionError{Location{}, UnsupportedTypePack{tp}};
+
+            if (auto pack = get<TypePack>(tp))
+            {
+                for (TypeId ty : pack->head)
+                    pushType(ty);
+
+                if (pack->tail)
+                    pushPack(*pack->tail);
+            }
+            else if (auto vtp = get<VariadicTypePack>(tp))
+                pushType(vtp->ty);
+
+            continue;
+        }
+
+        TypeId ty = types.back();
+        types.pop_back();
+
+        if (!isSupportedByTypeFunctions(ty))
+            return TypeFunctionError{Location{}, UnsupportedType{ty}};
+
+        if (auto ft = get<FunctionType>(ty))
+        {
+            for (TypePackId generic : ft->genericPacks)
+                pushPack(generic);
+        }
+
+        forEachChildSlot(ty, pushType, pushPack);
+    }
+
+    return std::nullopt;
+}
+
+static TypeId getCachedStringSingleton(TypeHandleState& s, const std::string& value)
+{
+    TypeId& ty = s.stringSingletons[value];
+
+    if (!ty)
+        ty = s.cacheArena->addType(SingletonType{StringSingleton{value}});
+
+    return ty;
+}
+
+// Returns the type equal types share if the type is a leaf type, like a primitive or a singleton
+static TypeId canonicalizeType(TypeHandleState& s, TypeId ty)
+{
+    BuiltinTypes* builtins = s.builtins;
+
+    if (auto pt = get<PrimitiveType>(ty))
+    {
+        switch (pt->type)
+        {
+        case PrimitiveType::NilType:
+            return builtins->nilType;
+        case PrimitiveType::Boolean:
+            return builtins->booleanType;
+        case PrimitiveType::Number:
+            return builtins->numberType;
+        case PrimitiveType::String:
+            return builtins->stringType;
+        case PrimitiveType::Thread:
+            return builtins->threadType;
+        case PrimitiveType::Buffer:
+            return builtins->bufferType;
+        default:
+            return nullptr;
+        }
+    }
+
+    if (get<AnyType>(ty))
+        return builtins->anyType;
+
+    if (get<UnknownType>(ty))
+        return builtins->unknownType;
+
+    if (get<NeverType>(ty))
+        return builtins->neverType;
+
+    if (auto st = get<SingletonType>(ty))
+    {
+        if (auto bs = get<BooleanSingleton>(st))
+            return bs->value ? builtins->trueType : builtins->falseType;
+
+        if (auto ss = get<StringSingleton>(st))
+            return getCachedStringSingleton(s, ss->value);
+    }
+
+    return nullptr;
+}
+
+// Returns the type and view a child of a type in a view is seen through
+static bool isStructuralType(TypeId ty);
+
+static TypeHandleKey resolveChildType(lua_State* L, TypeHandleState& s, TypeId child, uint32_t parentView)
+{
+    TypeFunctionCall* call = s.call;
+
+    // Only types private to the call hold proxies
+    if (const TypeView& view = s.views[parentView]; view.created || view.copies)
+    {
+        if (const TypeHandleKey* target = call->proxyTargets.find(child))
+            return *target;
+    }
+
+    TypeId ty = follow(child);
+
+    if (TypeId canonical = canonicalizeType(s, ty))
+        return {canonical, kGlobalView};
+
+    if (get<ExternType>(ty))
+        return {ty, kExternView};
+
+    // Arguments and aliases are checked up front, but extern types are only checked when they're reached
+    if (parentView == kExternView && !isSupportedByTypeFunctions(ty))
+        errorUnsupportedByTypeFunctions(L, ty);
+
+    if (std::optional<uint32_t> copiedFrom = s.views[parentView].copiedFrom; copiedFrom && !isStructuralType(ty))
+        return {ty, *copiedFrom};
+
+    return {ty, parentView};
+}
+
+static void pushTypeHandle(lua_State* L, TypeHandleState& s, TypeHandleKey key)
+{
+    luaL_checkstack(L, 3, "allocating type");
+
+    if (get<GenericType>(key.first))
+        s.call->touchedGenerics = true;
+
+    lua_getref(L, s.userdataTableRef);
+
+    if (const uint32_t* slot = s.handleSlots.find(key))
+    {
+        lua_rawgeti(L, -1, int(*slot));
+
+        if (!lua_isnil(L, -1))
+        {
+            lua_remove(L, -2);
+            return;
+        }
+
+        // The userdata was collected, but its destructor hasn't run yet
+        lua_pop(L, 1);
+    }
+
+    uint32_t slot = 0;
+
+    if (s.freeSlots.empty())
+        slot = ++s.slotCount;
+    else
+    {
+        slot = s.freeSlots.back();
+        s.freeSlots.pop_back();
+    }
+
+    TypeHandle* handle = static_cast<TypeHandle*>(lua_newuserdatataggedwithmetatable(L, sizeof(TypeHandle), kTypeUserdataTag));
+    handle->ty = key.first;
+    handle->view = key.second;
+    handle->slot = slot;
+
+    lua_pushvalue(L, -1);
+    lua_rawseti(L, -3, int(slot));
+
+    // Set after allocating, as a collection can run destructors that erase the old entry
+    s.handleSlots[key] = slot;
+
+    lua_remove(L, -2);
+}
+
+static void pushChildType(lua_State* L, TypeHandleState& s, TypeId child, uint32_t parentView)
+{
+    pushTypeHandle(L, s, resolveChildType(L, s, child, parentView));
+}
+
+static void addParent(ViewCopies& copies, TypeId child, TypeId parent)
+{
+    uint32_t& first = copies.firstParents[child];
+    copies.parents.push_back(ViewCopies::Parent{parent, first});
+    first = uint32_t(copies.parents.size());
+}
+
+// Types made by the call and copies of the types of views are private to the call, and the rest are shared with the solver
+static bool isPrivateType(const TypeHandleState& s, TypeHandleKey key)
+{
+    const TypeView& view = s.views[key.second];
+
+    if (view.created)
+        return true;
+
+    // Copied types map to their copies, so a type is private when it maps to itself
+    const TypeId* version = view.copies ? view.copies->privateVersions.find(key.first) : nullptr;
+    return version && *version == key.first;
+}
+
+// Returns what to store in a type of the destination view to refer to a type in a view
+static TypeId storeType(TypeHandleState& s, TypeHandleKey key, uint32_t destView)
+{
+    TypeFunctionCall* call = s.call;
+
+    if (key.second <= kExternView || key.second == destView)
+    {
+        // Shared types stored in a copy are its children, so the copy is repointed when they're copied
+        if (ViewCopies* copies = key.second == destView ? s.views[destView].copies.get() : nullptr;
+            copies && copies->storingInto && isStructuralType(key.first) && !isPrivateType(s, key))
+            addParent(*copies, key.first, copies->storingInto);
+
+        return key.first;
+    }
+
+    TypeId& proxy = call->proxies[key];
+
+    if (!proxy)
+    {
+        proxy = call->ctx->arena->addType(BoundType{key.first});
+        call->proxyTargets[proxy] = key;
+    }
+
+    return proxy;
+}
+
+static TypeId storeTypeHandle(TypeHandleState& s, const TypeHandle* handle, uint32_t destView)
+{
+    return storeType(s, {handle->ty, handle->view}, destView);
+}
+
+static TypeTag getTypeTag(lua_State* L, TypeId ty)
+{
+    if (auto pt = get<PrimitiveType>(ty))
+    {
+        switch (pt->type)
+        {
+        case PrimitiveType::NilType:
+            return TypeTag::Nil;
+        case PrimitiveType::Boolean:
+            return TypeTag::Boolean;
+        case PrimitiveType::Number:
+            return TypeTag::Number;
+        case PrimitiveType::String:
+            return TypeTag::String;
+        case PrimitiveType::Thread:
+            return TypeTag::Thread;
+        case PrimitiveType::Buffer:
+            return TypeTag::Buffer;
+        default:
+            break;
+        }
+    }
+    else if (get<UnknownType>(ty))
+        return TypeTag::Unknown;
+    else if (get<NeverType>(ty))
+        return TypeTag::Never;
+    else if (get<AnyType>(ty))
+        return TypeTag::Any;
+    else if (get<SingletonType>(ty))
+        return TypeTag::Singleton;
+    else if (get<NegationType>(ty))
+        return TypeTag::Negation;
+    else if (get<UnionType>(ty))
+        return TypeTag::Union;
+    else if (get<IntersectionType>(ty))
+        return TypeTag::Intersection;
+    else if (get<TableType>(ty) || get<MetatableType>(ty))
+        return TypeTag::Table;
+    else if (get<FunctionType>(ty))
+        return TypeTag::Function;
+    else if (get<ExternType>(ty))
+        return TypeTag::Extern;
+    else if (get<GenericType>(ty))
+        return TypeTag::Generic;
+
+    LUAU_ASSERT(!"Unsupported type in getTag");
+    luaL_error(L, "VM encountered unexpected type variant when determining tag");
+}
+
+static const char* getTag(lua_State* L, TypeId ty)
+{
+    return kTypeTagNames[size_t(getTypeTag(L, ty))];
+}
+
+// Tables with a metatable are a metatable type wrapping the table
+static bool isTypeFunctionTable(TypeId ty)
+{
+    return get<TableType>(ty) || get<MetatableType>(ty);
+}
+
+static const TableType* tableTypeOf(TypeId ty)
+{
+    if (auto tt = get<TableType>(ty))
+        return tt;
+
+    if (auto mt = get<MetatableType>(ty))
+        return get<TableType>(follow(mt->table));
+
+    return nullptr;
+}
+
+static void copyPath(lua_State* L, TypeHandleState& s, uint32_t viewIndex, TypeId mutated);
+
+// Checks that a setter can mutate a type, copying it and the types that refer to it the first time it's mutated through a view
+static void checkTypeMutable(lua_State* L, TypeHandleState& s, const TypeHandle* self, const char* fname)
+{
+    TypeView& view = s.views[self->view];
+
+    if (view.frozen)
+        luaL_error(L, "%s: cannot be called to mutate a frozen type, use `types.copy` to make a copy", fname);
+
+    if (view.created)
+        return;
+
+    if (!isPrivateType(s, {self->ty, self->view}))
+        copyPath(L, s, self->view, self->ty);
+
+    view.copies->storingInto = self->ty;
+}
+
+// A property's documentation and deprecation describe its types, so they're dropped once the types change
+static void dropDocumentation(Property& prop)
+{
+    prop.deprecated = false;
+    prop.deprecatedSuggestion.clear();
+    prop.location = std::nullopt;
+    prop.typeLocation = std::nullopt;
+    prop.documentationSymbol = std::nullopt;
+}
+
+static TableType* mutableTableTypeOf(TypeId ty)
+{
+    if (auto mt = get<MetatableType>(ty))
+        ty = follow(mt->table);
+
+    TableType* tt = getMutable<TableType>(ty);
+    LUAU_ASSERT(tt);
+    return tt;
+}
+
+static const std::string& checkStringSingleton(lua_State* L, int idx, const char* fname)
+{
+    TypeHandle* key = getTypeHandle(L, idx);
+
+    auto st = get<SingletonType>(key->ty);
+    if (!st)
+        luaL_error(L, "%s: expected to be given a singleton type, but got %s instead", fname, getTag(L, key->ty));
+
+    auto ss = get<StringSingleton>(st);
+    if (!ss)
+        luaL_error(L, "%s: expected to be given a string singleton type, but got %s instead", fname, getTag(L, key->ty));
+
+    return ss->value;
+}
+
+// Returns the generic type that stands in for a generic pack, which is the same one each time
+static TypeId getGenericPackPlaceholder(TypeHandleState& s, TypePackId tp)
+{
+    TypeFunctionCall* call = s.call;
+    call->touchedGenerics = true;
+
+    TypeId& placeholder = call->packPlaceholders[tp];
+
+    if (!placeholder)
+    {
+        placeholder = call->ctx->arena->addType(GenericType{});
+        call->placeholderPacks[placeholder] = tp;
+    }
+
+    return placeholder;
+}
+
+static bool isStructuralType(TypeId ty)
+{
+    return get<TableType>(ty) || get<MetatableType>(ty) || get<UnionType>(ty) || get<IntersectionType>(ty) || get<NegationType>(ty) ||
+           get<FunctionType>(ty);
+}
+
+// Replaces the proxies in the types private to this call that a type reaches with the types they refer to
+static void stripProxies(TypeHandleState& s, TypeHandleKey root)
+{
+    TypeFunctionCall* call = s.call;
+
+    DenseHashMap<TypeId, TypeId>& seen = s.walkSeen;
+    std::vector<TypeHandleKey>& stack = s.walkStack;
+    seen.clear(SIZE_MAX);
+    stack.clear();
+
+    uint32_t view = root.second;
+
+    // Shared types don't hold proxies, so only the types private to the call are entered
+    auto stripType = [&](TypeId& slot)
+    {
+        TypeHandleKey key{slot, view};
+
+        if (const TypeHandleKey* target = call->proxyTargets.find(slot))
+        {
+            slot = target->first;
+            key = *target;
+        }
+
+        key.first = follow(key.first);
+
+        if (!isStructuralType(key.first) || seen.contains(key.first) || !isPrivateType(s, key))
+            return;
+
+        seen[key.first] = key.first;
+        stack.push_back(key);
+    };
+
+    auto stripPack = [&](TypePackId& slot)
+    {
+        TypePackId tp = follow(slot);
+
+        while (true)
+        {
+            if (TypePack* pack = getMutable<TypePack>(tp))
+            {
+                for (TypeId& ty : pack->head)
+                    stripType(ty);
+
+                if (!pack->tail)
+                    return;
+
+                tp = follow(*pack->tail);
+            }
+            else
+            {
+                if (VariadicTypePack* vtp = getMutable<VariadicTypePack>(tp))
+                    stripType(vtp->ty);
+
+                return;
+            }
+        }
+    };
+
+    seen[root.first] = root.first;
+    stack.push_back(root);
+
+    while (!stack.empty())
+    {
+        TypeId ty = stack.back().first;
+        view = stack.back().second;
+        stack.pop_back();
+
+        forEachChildSlot(ty, stripType, stripPack);
+    }
+}
+
+// Compares types like serialized types were compared, which ignores names, metatables and the names of table properties
+struct TypeEquality
+{
+    TypeFunctionCall* call = nullptr;
+    SmallVector<std::pair<const void*, const void*>, 16> seen;
+    DenseHashSet<std::pair<const void*, const void*>, PairHash<const void*, const void*>> spilled;
+    int recursionCount = 0;
+
+    bool seenContains(const void* lhs, const void* rhs)
+    {
+        std::pair<const void*, const void*> pair{lhs, rhs};
+
+        if (seen.size() < 16)
+        {
+            for (const auto& entry : seen)
+            {
+                if (entry == pair)
+                    return true;
+            }
+
+            seen.push_back(pair);
+            return false;
+        }
+
+        for (const auto& entry : seen)
+        {
+            if (entry == pair)
+                return true;
+        }
+
+        if (spilled.contains(pair))
+            return true;
+
+        spilled.insert(pair);
+        return false;
+    }
+
+    bool areEqual(TypeId lhs, TypeId rhs)
+    {
+        lhs = follow(lhs);
+        rhs = follow(rhs);
+
+        if (lhs == rhs)
+            return true;
+
+        RecursionLimiter _ra("areEqual", &recursionCount, 100);
+
+        if (auto lp = get<PrimitiveType>(lhs))
+        {
+            auto rp = get<PrimitiveType>(rhs);
+            return rp && lp->type == rp->type;
+        }
+
+        if (get<AnyType>(lhs))
+            return get<AnyType>(rhs) != nullptr;
+
+        if (get<UnknownType>(lhs))
+            return get<UnknownType>(rhs) != nullptr;
+
+        if (get<NeverType>(lhs))
+            return get<NeverType>(rhs) != nullptr;
+
+        if (auto ls = get<SingletonType>(lhs))
+        {
+            auto rs = get<SingletonType>(rhs);
+            if (!rs)
+                return false;
+
+            if (auto lb = get<BooleanSingleton>(ls))
+            {
+                auto rb = get<BooleanSingleton>(rs);
+                return rb && lb->value == rb->value;
+            }
+
+            if (auto lstr = get<StringSingleton>(ls))
+            {
+                auto rstr = get<StringSingleton>(rs);
+                return rstr && lstr->value == rstr->value;
+            }
+
+            return false;
+        }
+
+        if (auto lu = get<UnionType>(lhs))
+        {
+            auto ru = get<UnionType>(rhs);
+            return ru && areEqual(lhs, rhs, lu->options, ru->options);
+        }
+
+        if (auto li = get<IntersectionType>(lhs))
+        {
+            auto ri = get<IntersectionType>(rhs);
+            return ri && areEqual(lhs, rhs, li->parts, ri->parts);
+        }
+
+        if (auto ln = get<NegationType>(lhs))
+        {
+            auto rn = get<NegationType>(rhs);
+            if (!rn)
+                return false;
+
+            if (seenContains(lhs, rhs))
+                return true;
+
+            return areEqual(ln->ty, rn->ty);
+        }
+
+        if (isTypeFunctionTable(lhs))
+            return isTypeFunctionTable(rhs) && areTablesEqual(lhs, rhs);
+
+        if (auto lf = get<FunctionType>(lhs))
+        {
+            auto rf = get<FunctionType>(rhs);
+            return rf && areFunctionsEqual(lhs, rhs, lf, rf);
+        }
+
+        // Extern types are only equal to themselves
+        if (get<ExternType>(lhs))
+            return false;
+
+        if (get<GenericType>(lhs))
+        {
+            if (!get<GenericType>(rhs))
+                return false;
+
+            const TypePackId* lp = call->placeholderPacks.find(lhs);
+            const TypePackId* rp = call->placeholderPacks.find(rhs);
+
+            if (lp || rp)
+                return lp && rp && arePacksEqual(*lp, *rp);
+
+            auto lg = get<GenericType>(lhs);
+            auto rg = get<GenericType>(rhs);
+            return lg->explicitName == rg->explicitName &&
+                   genericName(lg->explicitName, lg->name, lg->index) == genericName(rg->explicitName, rg->name, rg->index);
+        }
+
+        return false;
+    }
+
+    bool areEqual(TypeId lhs, TypeId rhs, const std::vector<TypeId>& lhsComponents, const std::vector<TypeId>& rhsComponents)
+    {
+        if (seenContains(lhs, rhs))
+            return true;
+
+        if (lhsComponents.size() != rhsComponents.size())
+            return false;
+
+        for (size_t i = 0; i < lhsComponents.size(); ++i)
+        {
+            if (!areEqual(lhsComponents[i], rhsComponents[i]))
+                return false;
+        }
+
+        return true;
+    }
+
+    bool areTablesEqual(TypeId lhs, TypeId rhs)
+    {
+        if (seenContains(lhs, rhs))
+            return true;
+
+        static const TableType empty;
+
+        const TableType* lt = tableTypeOf(lhs);
+        const TableType* rt = tableTypeOf(rhs);
+        lt = lt ? lt : &empty;
+        rt = rt ? rt : &empty;
+
+        if (lt->props.size() != rt->props.size())
+            return false;
+
+        if (bool(lt->indexer) != bool(rt->indexer))
+            return false;
+
+        if (lt->indexer && rt->indexer)
+        {
+            if (!areEqual(lt->indexer->indexType, rt->indexer->indexType))
+                return false;
+
+            if (!areEqual(lt->indexer->indexResultType, rt->indexer->indexResultType))
+                return false;
+        }
+
+        // Properties are compared in order without comparing their names, like serialized types are
+        auto l = lt->props.begin();
+        auto r = rt->props.begin();
+
+        for (; l != lt->props.end(); ++l, ++r)
+        {
+            const Property& lp = l->second;
+            const Property& rp = r->second;
+
+            if (bool(lp.readTy) != bool(rp.readTy))
+                return false;
+
+            if (lp.readTy && !areEqual(*lp.readTy, *rp.readTy))
+                return false;
+
+            if (bool(lp.writeTy) != bool(rp.writeTy))
+                return false;
+
+            if (lp.writeTy && !areEqual(*lp.writeTy, *rp.writeTy))
+                return false;
+        }
+
+        return true;
+    }
+
+    bool areFunctionsEqual(TypeId lhs, TypeId rhs, const FunctionType* lf, const FunctionType* rf)
+    {
+        if (seenContains(lhs, rhs))
+            return true;
+
+        if (lf->generics.size() != rf->generics.size())
+            return false;
+
+        for (size_t i = 0; i < lf->generics.size(); ++i)
+        {
+            if (!areEqual(lf->generics[i], rf->generics[i]))
+                return false;
+        }
+
+        if (lf->genericPacks.size() != rf->genericPacks.size())
+            return false;
+
+        for (size_t i = 0; i < lf->genericPacks.size(); ++i)
+        {
+            if (!arePacksEqual(lf->genericPacks[i], rf->genericPacks[i]))
+                return false;
+        }
+
+        return arePacksEqual(lf->argTypes, rf->argTypes) && arePacksEqual(lf->retTypes, rf->retTypes);
+    }
+
+    // Only the heads of type packs are compared, like serialized type packs are
+    bool arePacksEqual(TypePackId lhs, TypePackId rhs)
+    {
+        lhs = follow(lhs);
+        rhs = follow(rhs);
+
+        if (auto lp = get<TypePack>(lhs))
+        {
+            auto rp = get<TypePack>(rhs);
+            if (!rp || lp->head.size() != rp->head.size())
+                return false;
+
+            for (size_t i = 0; i < lp->head.size(); ++i)
+            {
+                if (!areEqual(lp->head[i], rp->head[i]))
+                    return false;
+            }
+
+            return true;
+        }
+
+        if (auto lv = get<VariadicTypePack>(lhs))
+        {
+            auto rv = get<VariadicTypePack>(rhs);
+            if (!rv)
+                return false;
+
+            if (seenContains(lhs, rhs))
+                return true;
+
+            return areEqual(lv->ty, rv->ty);
+        }
+
+        if (auto lg = get<GenericTypePack>(lhs))
+        {
+            auto rg = get<GenericTypePack>(rhs);
+            return rg && lg->explicitName == rg->explicitName &&
+                   genericName(lg->explicitName, lg->name, lg->index) == genericName(rg->explicitName, rg->name, rg->index);
+        }
+
+        return false;
+    }
+};
+
+using TypeClones = DenseHashMap<TypeHandleKey, TypeId, TypeHandleKeyHash>;
+
+// Copies the types private to the call that are reachable from a type in a view, sharing the rest as they can't be mutated
+// Returns nullptr if the copy has more types than the iteration limit allows when it's limited
+static TypeId cloneTypes(lua_State* L, TypeHandleState& s, TypeHandleKey root, TypeClones& clones, bool limited)
+{
+    TypeArena* arena = s.call->ctx->arena;
+
+    std::vector<std::pair<TypeId, uint32_t>> queue;
+    size_t steps = 0;
+
+    auto cloneType = [&](TypeHandleKey key) -> TypeId
+    {
+        if (!isStructuralType(key.first) || !isPrivateType(s, key))
+            return key.first;
+
+        if (const TypeId* clone = clones.find(key))
+            return *clone;
+
+        TypeId clone = arena->addTV(Type{key.first->ty});
+        asMutable(clone)->documentationSymbol = key.first->documentationSymbol;
+
+        // Copies used to be deserialized into types without names
+        if (TableType* tt = getMutable<TableType>(clone))
+        {
+            tt->name = std::nullopt;
+            tt->syntheticName = std::nullopt;
+            tt->instantiatedTypeParams.clear();
+            tt->instantiatedTypePackParams.clear();
+        }
+        else if (MetatableType* mt = getMutable<MetatableType>(clone))
+            mt->syntheticName = std::nullopt;
+
+        clones[key] = clone;
+        queue.emplace_back(clone, key.second);
+        return clone;
+    };
+
+    TypeId result = cloneType(root);
+
+    while (!queue.empty())
+    {
+        if (limited && steps + queue.size() >= size_t(DFInt::LuauTypeFunctionSerdeIterationLimit))
+            return nullptr;
+
+        ++steps;
+
+        TypeId clone = queue.back().first;
+        uint32_t view = queue.back().second;
+        queue.pop_back();
+
+        // The clone still refers to the children of the type it was copied from, which are seen through its view
+        auto clonePack = [&](TypePackId& slot)
+        {
+            TypePackId tp = follow(slot);
+
+            if (auto pack = get<TypePack>(tp))
+            {
+                std::vector<TypeId> head;
+                head.reserve(pack->head.size());
+
+                for (TypeId ty : pack->head)
+                    head.push_back(cloneType(resolveChildType(L, s, ty, view)));
+
+                std::optional<TypePackId> tail = pack->tail;
+
+                if (tail)
+                {
+                    if (auto vtp = get<VariadicTypePack>(follow(*tail)))
+                        tail = arena->addTypePack(VariadicTypePack{cloneType(resolveChildType(L, s, vtp->ty, view)), vtp->hidden});
+                }
+
+                slot = arena->addTypePack(TypePack{std::move(head), tail});
+            }
+            else if (auto vtp = get<VariadicTypePack>(tp))
+                slot = arena->addTypePack(VariadicTypePack{cloneType(resolveChildType(L, s, vtp->ty, view)), vtp->hidden});
+        };
+
+        forEachChildSlot(
+            clone,
+            [&](TypeId& slot)
+            {
+                slot = cloneType(resolveChildType(L, s, slot, view));
+            },
+            clonePack
+        );
+    }
+
+    return result;
+}
+
+// Records where each type of a view is referred to from, by walking the types reachable from its root
+static void buildParentIndex(lua_State* L, TypeHandleState& s, uint32_t viewIndex, ViewCopies& copies)
+{
+    TypeId root = s.views[viewIndex].root;
+    std::vector<TypeId> stack{root};
+    DenseHashSet<TypeId> seen;
+    seen.insert(root);
+
+    TypeId parent = nullptr;
+
+    auto visitType = [&](TypeId child)
+    {
+        TypeHandleKey key = resolveChildType(L, s, child, viewIndex);
+
+        if (key.second != viewIndex || !isStructuralType(key.first))
+            return;
+
+        addParent(copies, key.first, parent);
+
+        if (!seen.contains(key.first))
+        {
+            seen.insert(key.first);
+            stack.push_back(key.first);
+        }
+    };
+
+    auto visitPack = [&](TypePackId& slot)
+    {
+        TypePackId tp = follow(slot);
+
+        if (const TypePack* pack = get<TypePack>(tp))
+        {
+            for (TypeId ty : pack->head)
+                visitType(ty);
+
+            if (pack->tail)
+                tp = follow(*pack->tail);
+        }
+
+        if (const VariadicTypePack* vtp = get<VariadicTypePack>(tp))
+            visitType(vtp->ty);
+    };
+
+    while (!stack.empty())
+    {
+        parent = stack.back();
+        stack.pop_back();
+
+        forEachChildSlot(
+            parent,
+            [&](TypeId& slot)
+            {
+                visitType(slot);
+            },
+            visitPack
+        );
+    }
+}
+
+// Points the children of a copy that were copied at their copies, which drops the documentation of the properties that refer to them
+static void repointChildren(TypeArena* arena, const ViewCopies& copies, TypeId copy)
+{
+    // Private children map to themselves, so only children that were copied are repointed
+    auto repoint = [&](TypeId& slot)
+    {
+        TypeId child = follow(slot);
+        const TypeId* version = copies.privateVersions.find(child);
+
+        if (!version || *version == child)
+            return false;
+
+        slot = *version;
+        return true;
+    };
+
+    // Packs are shared with the types they were copied from, so they're replaced instead of changed
+    auto repointPack = [&](TypePackId& slot)
+    {
+        TypePackId tp = follow(slot);
+
+        if (const TypePack* pack = get<TypePack>(tp))
+        {
+            std::vector<TypeId> head = pack->head;
+            std::optional<TypePackId> tail = pack->tail;
+            bool changed = false;
+
+            for (TypeId& ty : head)
+                changed = repoint(ty) || changed;
+
+            if (const VariadicTypePack* vtp = tail ? get<VariadicTypePack>(follow(*tail)) : nullptr)
+            {
+                TypeId ty = vtp->ty;
+
+                if (repoint(ty))
+                {
+                    tail = arena->addTypePack(VariadicTypePack{ty, vtp->hidden});
+                    changed = true;
+                }
+            }
+
+            if (changed)
+                slot = arena->addTypePack(TypePack{std::move(head), tail});
+        }
+        else if (const VariadicTypePack* vtp = get<VariadicTypePack>(tp))
+        {
+            TypeId ty = vtp->ty;
+
+            if (repoint(ty))
+                slot = arena->addTypePack(VariadicTypePack{ty, vtp->hidden});
+        }
+    };
+
+    if (TableType* tt = getMutable<TableType>(copy))
+    {
+        for (auto& [_, prop] : tt->props)
+        {
+            bool changed = false;
+
+            if (prop.readTy)
+                changed = repoint(*prop.readTy) || changed;
+
+            if (prop.writeTy)
+                changed = repoint(*prop.writeTy) || changed;
+
+            if (changed)
+                dropDocumentation(prop);
+        }
+
+        if (tt->indexer)
+        {
+            repoint(tt->indexer->indexType);
+            repoint(tt->indexer->indexResultType);
+        }
+    }
+    else if (MetatableType* mt = getMutable<MetatableType>(copy))
+    {
+        repoint(mt->metatable);
+
+        // Setting the metatable of a copy moves its table into a type of its own, which holds the children the copy was recorded with
+        if (!repoint(mt->table) && copies.privateVersions.contains(follow(mt->table)))
+            repointChildren(arena, copies, follow(mt->table));
+    }
+    else
+        forEachChildSlot(copy, repoint, repointPack);
+}
+
+// Copies a type of a view and every type that refers to it, so the rest of the view stays shared with the solver
+// Types that refer to a copied type have changed, so they don't keep their documentation
+static void copyPath(lua_State* L, TypeHandleState& s, uint32_t viewIndex, TypeId mutated)
+{
+    TypeFunctionCall* call = s.call;
+    TypeArena* arena = call->ctx->arena;
+    TypeView& view = s.views[viewIndex];
+
+    if (!view.copies)
+    {
+        std::unique_ptr<ViewCopies> copies = std::make_unique<ViewCopies>();
+        buildParentIndex(L, s, viewIndex, *copies);
+        view.copies = std::move(copies);
+        call->copiedViews.push_back(viewIndex);
+    }
+
+    ViewCopies& copies = *view.copies;
+
+    std::vector<TypeId> path;
+    std::vector<TypeId> copiedParents;
+
+    auto copyType = [&](TypeId ty)
+    {
+        TypeId copy = arena->addTV(Type{ty->ty});
+
+        // Copies used to be deserialized into types without names
+        if (TableType* tt = getMutable<TableType>(copy))
+        {
+            tt->name = std::nullopt;
+            tt->syntheticName = std::nullopt;
+            tt->instantiatedTypeParams.clear();
+            tt->instantiatedTypePackParams.clear();
+        }
+        else if (MetatableType* mt = getMutable<MetatableType>(copy))
+            mt->syntheticName = std::nullopt;
+        // Functions are documented by the comments at their definitions
+        else if (FunctionType* ft = getMutable<FunctionType>(copy))
+        {
+            ft->definition = std::nullopt;
+            ft->isDeprecatedFunction = false;
+            ft->deprecatedInfo = nullptr;
+        }
+
+        copies.privateVersions[ty] = copy;
+        copies.privateVersions[copy] = copy;
+        path.push_back(ty);
+    };
+
+    copyType(mutated);
+
+    // Climbs from the mutated type, stopping at copies, which only need their children repointed
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        const uint32_t* first = copies.firstParents.find(path[i]);
+
+        for (uint32_t edge = first ? *first : 0; edge != 0; edge = copies.parents[edge - 1].next)
+        {
+            TypeId parent = copies.parents[edge - 1].ty;
+
+            if (const TypeId* version = copies.privateVersions.find(parent))
+                copiedParents.push_back(*version);
+            else
+                copyType(parent);
+        }
+    }
+
+    for (TypeId ty : path)
+        repointChildren(arena, copies, *copies.privateVersions.find(ty));
+
+    for (TypeId parent : copiedParents)
+        repointChildren(arena, copies, parent);
+
+    // Handles and proxies of the copied types now see the copies
+    lua_getref(L, s.userdataTableRef);
+
+    for (TypeId ty : path)
+    {
+        TypeHandleKey key{ty, viewIndex};
+        TypeId copy = *copies.privateVersions.find(ty);
+
+        if (const uint32_t* found = s.handleSlots.find(key))
+        {
+            uint32_t slot = *found;
+            s.handleSlots.erase(key);
+
+            lua_rawgeti(L, -1, int(slot));
+
+            // Collected handles are left for their destructor to free
+            if (TypeHandle* handle = static_cast<TypeHandle*>(lua_touserdatatagged(L, -1, kTypeUserdataTag)))
+            {
+                handle->ty = copy;
+                s.handleSlots[{copy, viewIndex}] = slot;
+            }
+
+            lua_pop(L, 1);
+        }
+
+        if (const TypeId* found = call->proxies.find(key))
+        {
+            TypeId proxy = *found;
+
+            call->proxies.erase(key);
+            call->proxies[{copy, viewIndex}] = proxy;
+            call->proxyTargets[proxy] = {copy, viewIndex};
+            asMutable(proxy)->ty.emplace<BoundType>(copy);
+        }
+    }
+
+    lua_pop(L, 1);
+
+    if (const TypeId* root = copies.privateVersions.find(view.root))
+        view.root = *root;
+}
+
+struct InScopeGeneric
+{
+    bool isNamed = false;
+    std::string name;
+    TypeId ty = nullptr;
+    TypePackId tp = nullptr;
+};
+
+// Rebuilds a type like it used to be deserialized, which binds generics by name to the innermost function that declares them
+// Returns nullptr after pushing an error to the runtime builder if the type can't be rebuilt
+class TypeRebuilder
+{
+    lua_State* L;
+    TypeHandleState& s;
+    TypeFunctionCall* call;
+    TypeFunctionRuntimeBuilderState* builder;
+    TypeArena* arena;
+
+    std::vector<std::pair<TypeHandleKey, TypeId>> queue;
+    TypeClones types;
+
+    // Generics in scope, with the queue sizes at which their functions were entered so they go out of scope after their children
+    std::vector<InScopeGeneric> genericTypes;
+    std::vector<InScopeGeneric> genericPacks;
+    std::vector<std::tuple<size_t, size_t, size_t>> functionScopes;
+
+    size_t steps = 0;
+
+public:
+    TypeRebuilder(lua_State* L, TypeHandleState& s)
+        : L(L)
+        , s(s)
+        , call(s.call)
+        , builder(getTypeFunctionRuntime(L)->runtimeBuilder)
+        , arena(s.call->ctx->arena)
+    {
+    }
+
+    TypeId rebuild(TypeHandleKey root)
+    {
+        TypeId result = rebuildType(root);
+
+        while (!queue.empty() && builder->errors.empty())
+        {
+            if (DFInt::LuauTypeFunctionSerdeIterationLimit != 0 && steps + queue.size() >= size_t(DFInt::LuauTypeFunctionSerdeIterationLimit))
+                return call->ctx->builtins->errorType;
+
+            ++steps;
+
+            auto [key, target] = queue.back();
+            queue.pop_back();
+
+            rebuildChildren(key, target);
+
+            if (!functionScopes.empty() && queue.size() == std::get<0>(functionScopes.back()) && builder->errors.empty())
+            {
+                genericTypes.resize(std::get<1>(functionScopes.back()));
+                genericPacks.resize(std::get<2>(functionScopes.back()));
+                functionScopes.pop_back();
+            }
+        }
+
+        return builder->errors.empty() ? result : nullptr;
+    }
+
+private:
+    void error(std::string message)
+    {
+        builder->errors.emplace_back(Location{}, RuntimeError{std::move(message)});
+    }
+
+    TypeHandleKey child(TypeId ty, uint32_t view)
+    {
+        return resolveChildType(L, s, ty, view);
+    }
+
+    TypeId rebuildType(TypeHandleKey key)
+    {
+        if (!builder->errors.empty())
+            return nullptr;
+
+        TypeId ty = key.first;
+
+        if (!isStructuralType(ty) && !get<GenericType>(ty))
+            return ty;
+
+        if (const TypeId* target = types.find(key))
+            return *target;
+
+        TypeId target = nullptr;
+
+        if (auto gt = get<GenericType>(ty))
+        {
+            if (const TypePackId* pack = call->placeholderPacks.find(ty))
+            {
+                const GenericTypePack* gtp = get<GenericTypePack>(*pack);
+                std::string name = genericName(gtp->explicitName, gtp->name, gtp->index);
+                error(format("Generic type pack '%s...' cannot be placed in a type position", name.c_str()));
+                return nullptr;
+            }
+
+            std::string name = genericName(gt->explicitName, gt->name, gt->index);
+
+            auto it = std::find_if(
+                genericTypes.rbegin(),
+                genericTypes.rend(),
+                [&](const InScopeGeneric& el)
+                {
+                    return gt->explicitName == el.isNamed && name == el.name;
+                }
+            );
+
+            if (it == genericTypes.rend())
+            {
+                error(format("Generic type '%s' is not in a scope of the active generic function", name.c_str()));
+                return nullptr;
+            }
+
+            target = it->ty;
+        }
+        else if (get<TableType>(ty))
+            target = arena->addType(TableType{TableType::Props{}, std::nullopt, TypeLevel{}, TableState::Sealed});
+        else if (get<MetatableType>(ty))
+        {
+            TypeId emptyTable = arena->addType(TableType{TableType::Props{}, std::nullopt, TypeLevel{}, TableState::Sealed});
+            target = arena->addType(MetatableType{emptyTable, emptyTable});
+        }
+        else if (get<UnionType>(ty))
+            target = arena->addTV(Type(UnionType{{}}));
+        else if (get<IntersectionType>(ty))
+            target = arena->addTV(Type(IntersectionType{{}}));
+        else if (get<NegationType>(ty))
+            target = arena->addType(NegationType{call->ctx->builtins->unknownType});
+        else if (get<FunctionType>(ty))
+        {
+            TypePackId emptyTypePack = arena->addTypePack(TypePack{});
+            target = arena->addType(FunctionType{emptyTypePack, emptyTypePack, {}, false});
+        }
+
+        // Generics are mapped to shared types, and the rest keep their documentation, which copies that changed already dropped
+        if (!get<GenericType>(ty))
+            asMutable(target)->documentationSymbol = ty->documentationSymbol;
+
+        types[key] = target;
+        queue.emplace_back(key, target);
+        return target;
+    }
+
+    TypePackId rebuildPack(TypePackId tp, uint32_t view)
+    {
+        tp = follow(tp);
+
+        if (auto pack = get<TypePack>(tp))
+        {
+            std::vector<TypeId> head;
+            head.reserve(pack->head.size());
+
+            for (TypeId ty : pack->head)
+                head.push_back(rebuildType(child(ty, view)));
+
+            std::optional<TypePackId> tail;
+            if (pack->tail)
+                tail = rebuildPack(*pack->tail, view);
+
+            return arena->addTypePack(TypePack{std::move(head), tail});
+        }
+
+        if (auto vtp = get<VariadicTypePack>(tp))
+            return arena->addTypePack(VariadicTypePack{rebuildType(child(vtp->ty, view)), vtp->hidden});
+
+        if (auto gtp = get<GenericTypePack>(tp))
+        {
+            std::string name = genericName(gtp->explicitName, gtp->name, gtp->index);
+
+            auto it = std::find_if(
+                genericPacks.rbegin(),
+                genericPacks.rend(),
+                [&](const InScopeGeneric& el)
+                {
+                    return gtp->explicitName == el.isNamed && name == el.name;
+                }
+            );
+
+            if (it == genericPacks.rend())
+            {
+                error(format("Generic type pack '%s...' is not in a scope of the active generic function", name.c_str()));
+                return nullptr;
+            }
+
+            return it->tp;
+        }
+
+        return tp;
+    }
+
+    TableType::Props rebuildProps(const TableType::Props& props, uint32_t view)
+    {
+        TableType::Props result;
+
+        for (const auto& [name, prop] : props)
+        {
+            if (!prop.readTy && !prop.writeTy)
+                continue;
+
+            // Copied so the property keeps its documentation
+            Property& rebuilt = result[name] = prop;
+
+            if (prop.readTy)
+                rebuilt.readTy = rebuildType(child(*prop.readTy, view));
+
+            if (prop.writeTy)
+                rebuilt.writeTy = rebuildType(child(*prop.writeTy, view));
+        }
+
+        return result;
+    }
+
+    std::optional<TableIndexer> rebuildIndexer(const std::optional<TableIndexer>& indexer, uint32_t view)
+    {
+        if (!indexer)
+            return std::nullopt;
+
+        return TableIndexer{
+            rebuildType(child(indexer->indexType, view)), rebuildType(child(indexer->indexResultType, view)), indexer->isReadOnly
+        };
+    }
+
+    void rebuildChildren(TypeHandleKey key, TypeId target)
+    {
+        auto [ty, view] = key;
+
+        if (auto ut = get<UnionType>(ty))
+        {
+            UnionType* targetUnion = getMutable<UnionType>(target);
+            for (TypeId option : ut->options)
+                targetUnion->options.push_back(rebuildType(child(option, view)));
+        }
+        else if (auto it = get<IntersectionType>(ty))
+        {
+            IntersectionType* targetIntersection = getMutable<IntersectionType>(target);
+            for (TypeId part : it->parts)
+                targetIntersection->parts.push_back(rebuildType(child(part, view)));
+        }
+        else if (auto nt = get<NegationType>(ty))
+            getMutable<NegationType>(target)->ty = rebuildType(child(nt->ty, view));
+        else if (auto tt = get<TableType>(ty))
+        {
+            TableType* targetTable = getMutable<TableType>(target);
+            targetTable->props = rebuildProps(tt->props, view);
+            targetTable->indexer = rebuildIndexer(tt->indexer, view);
+            targetTable->definitionModuleName = tt->definitionModuleName;
+            targetTable->definitionLocation = tt->definitionLocation;
+        }
+        else if (auto mt = get<MetatableType>(ty))
+        {
+            MetatableType* targetMetatable = getMutable<MetatableType>(target);
+
+            static const TableType empty;
+            const TableType* tt = get<TableType>(follow(mt->table));
+            tt = tt ? tt : &empty;
+
+            TableType table{rebuildProps(tt->props, view), rebuildIndexer(tt->indexer, view), TypeLevel{}, TableState::Sealed};
+            table.definitionModuleName = tt->definitionModuleName;
+            table.definitionLocation = tt->definitionLocation;
+            targetMetatable->table = arena->addType(std::move(table));
+            targetMetatable->metatable = rebuildType(child(mt->metatable, view));
+        }
+        else if (auto ft = get<FunctionType>(ty))
+            rebuildFunction(ft, view, getMutable<FunctionType>(target));
+    }
+
+    void rebuildFunction(const FunctionType* ft, uint32_t view, FunctionType* target)
+    {
+        functionScopes.emplace_back(queue.size(), genericTypes.size(), genericPacks.size());
+        std::set<std::pair<bool, std::string>> genericNames;
+
+        // Introduce generic function parameters into scope
+        std::vector<TypeHandleKey> generics;
+        generics.reserve(ft->generics.size());
+
+        for (TypeId generic : ft->generics)
+        {
+            TypeHandleKey key = child(generic, view);
+            auto gt = get<GenericType>(key.first);
+
+            if (!gt || call->placeholderPacks.contains(key.first))
+            {
+                error("Encountered unexpected generic");
+                return;
+            }
+
+            std::pair<bool, std::string> nameKey{gt->explicitName, genericName(gt->explicitName, gt->name, gt->index)};
+
+            // Duplicates are not allowed
+            if (genericNames.find(nameKey) != genericNames.end())
+            {
+                error(format("Duplicate type parameter '%s'", nameKey.second.c_str()));
+                return;
+            }
+
+            genericNames.insert(nameKey);
+
+            TypeId mapping = arena->addTV(Type(gt->explicitName ? GenericType{call->ctx->scope.get(), gt->name} : GenericType{}));
+            genericTypes.push_back(InScopeGeneric{nameKey.first, nameKey.second, mapping, nullptr});
+            generics.push_back(key);
+        }
+
+        for (TypePackId generic : ft->genericPacks)
+        {
+            auto gtp = get<GenericTypePack>(follow(generic));
+
+            if (!gtp)
+            {
+                error("Encountered unexpected generic type pack");
+                return;
+            }
+
+            std::pair<bool, std::string> nameKey{gtp->explicitName, genericName(gtp->explicitName, gtp->name, gtp->index)};
+
+            // Duplicates are not allowed
+            if (genericNames.find(nameKey) != genericNames.end())
+            {
+                error(format("Duplicate type parameter '%s'", nameKey.second.c_str()));
+                return;
+            }
+
+            genericNames.insert(nameKey);
+
+            TypePackId mapping =
+                arena->addTypePack(TypePackVar(gtp->explicitName ? GenericTypePack{call->ctx->scope.get(), gtp->name} : GenericTypePack{}));
+            genericPacks.push_back(InScopeGeneric{nameKey.first, nameKey.second, nullptr, mapping});
+        }
+
+        target->generics.reserve(generics.size());
+        for (TypeHandleKey key : generics)
+            target->generics.push_back(rebuildType(key));
+
+        target->genericPacks.reserve(ft->genericPacks.size());
+        for (TypePackId generic : ft->genericPacks)
+            target->genericPacks.push_back(rebuildPack(generic, view));
+
+        target->argTypes = rebuildPack(ft->argTypes, view);
+        target->retTypes = rebuildPack(ft->retTypes, view);
+        target->argNames = ft->argNames;
+        target->definition = ft->definition;
+        target->isDeprecatedFunction = ft->isDeprecatedFunction;
+        target->deprecatedInfo = ft->deprecatedInfo;
+    }
+};
+
+// Returns the type to pass to the solver for a type userdata, or nullptr after pushing an error to the runtime builder
+static TypeId getTypeForSolver(lua_State* L, TypeHandleState& s, const TypeHandle* handle)
+{
+    if (s.call->touchedGenerics)
+        return TypeRebuilder{L, s}.rebuild({handle->ty, handle->view});
+
+    // The solver caches results for types it assumes won't change, so mutable types are copied
+    if (const TypeView& view = s.views[handle->view]; view.created || view.copies)
+    {
+        TypeClones clones;
+        return cloneTypes(L, s, {handle->ty, handle->view}, clones, /* limited */ false);
+    }
+
+    return handle->ty;
+}
+
+TypeFunctionCall::~TypeFunctionCall()
+{
+    // Copies only last for the call, as the views they're of can't be reached after it
+    std::vector<TypeView>& views = ctx->typeFunctionRuntime->handleState.views;
+
+    for (uint32_t view : copiedViews)
+        views[view].copies.reset();
+}
+
+void beginTypeFunctionCall(lua_State* L, TypeFunctionCall& call)
+{
+    TypeHandleState& s = getTypeHandleState(L);
+
+    // Shared types have to outlive every call they're returned from
+    if (s.cacheArena != call.ctx->arena.get())
+    {
+        s.cacheArena = call.ctx->arena;
+        s.stringSingletons.clear();
+        s.singletonStrings.clear();
+        s.optionals.clear();
+    }
+
+    call.createdView = uint32_t(s.views.size());
+    s.views.push_back(TypeView{/* frozen */ false, /* created */ true});
+}
+
+void pushArgumentType(lua_State* L, TypeId ty)
+{
+    TypeHandleState& s = getTypeHandleState(L);
+
+    uint32_t view = uint32_t(s.views.size());
+    s.views.push_back(TypeView{/* frozen */ false, /* created */ false, ty});
+
+    pushTypeHandle(L, s, resolveChildType(L, s, ty, view));
+}
+
+std::optional<TypeFunctionError> pushAliasType(lua_State* L, TypeId ty)
+{
+    TypeHandleState& s = getTypeHandleState(L);
+
+    if (const uint32_t* view = s.aliasViews.find(ty))
+    {
+        pushTypeHandle(L, s, resolveChildType(L, s, ty, *view));
+        return std::nullopt;
+    }
+
+    if (std::optional<TypeFunctionError> error = findUnsupportedByTypeFunctions(ty))
+        return error;
+
+    uint32_t view = uint32_t(s.views.size());
+    s.views.push_back(TypeView{/* frozen */ true, /* created */ false});
+    s.aliasViews[ty] = view;
+
+    pushTypeHandle(L, s, resolveChildType(L, s, ty, view));
+    return std::nullopt;
+}
+
+void pushAliasCallResult(lua_State* L, TypeId ty)
+{
+    TypeHandleState& s = getTypeHandleState(L);
+
+    if (std::optional<TypeFunctionError> error = findUnsupportedByTypeFunctions(ty))
+    {
+        std::string message = toString(*error);
+        luaL_error(L, "%s", message.c_str());
+    }
+
+    uint32_t view = uint32_t(s.views.size());
+    s.views.push_back(TypeView{/* frozen */ true, /* created */ false});
+
+    pushTypeHandle(L, s, resolveChildType(L, s, ty, view));
+}
+
+TypeId getTypeFromUserData(lua_State* L, int idx)
+{
+    return getTypeHandle(L, idx)->ty;
+}
+
+TypeId finishTypeFunctionCall(lua_State* L, int idx)
+{
+    TypeHandleState& s = getTypeHandleState(L);
+    TypeFunctionCall* call = s.call;
+    TypeHandle* result = getTypeHandle(L, idx);
+
+    if (call->touchedGenerics)
+        return TypeRebuilder{L, s}.rebuild({result->ty, result->view});
+
+    if (const TypeView& view = s.views[result->view]; (view.created || view.copies) && !call->proxyTargets.empty())
+        stripProxies(s, {result->ty, result->view});
+
+    return result->ty;
+}
+
 void deallocTypeUserData(lua_State* L, void* data)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* handle = static_cast<TypeHandle*>(data);
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandleKey key{handle->ty, handle->view};
+
+        // A getter can make a new userdata for the handle after this one was collected, but before this destructor ran
+        if (const uint32_t* slot = s.handleSlots.find(key); slot && *slot == handle->slot)
+            s.handleSlots.erase(key);
+
+        s.freeSlots.push_back(handle->slot);
+    }
+
     // only non-owning pointers into an arena is stored
 }
 
@@ -524,6 +2319,34 @@ static int createBuffer(lua_State* L)
 // Returns the type instance representing string or boolean singleton or nil
 static int createSingleton(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+
+        if (lua_isboolean(L, 1))
+        {
+            bool value = luaL_checkboolean(L, 1);
+            pushTypeHandle(L, s, {value ? s.builtins->trueType : s.builtins->falseType, kGlobalView});
+            return 1;
+        }
+
+        // n.b. we cannot use lua_isstring here because lua committed the cardinal sin of calling a number a string
+        if (lua_type(L, 1) == LUA_TSTRING)
+        {
+            std::string value = luaL_checkstring(L, 1);
+            pushTypeHandle(L, s, {getCachedStringSingleton(s, value), kGlobalView});
+            return 1;
+        }
+
+        if (lua_isnil(L, 1))
+        {
+            pushTypeHandle(L, s, {s.builtins->nilType, kGlobalView});
+            return 1;
+        }
+
+        luaL_error(L, "types.singleton: can't create a singleton from a %s", luaL_typename(L, 1));
+    }
+
     if (lua_isboolean(L, 1)) // Create boolean singleton
     {
         bool value = luaL_checkboolean(L, 1);
@@ -555,6 +2378,39 @@ static int createSingleton(lua_State* L)
 // Create a generic type with the specified type. If an optional boolean is set to true, result is a generic pack
 static int createGeneric(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        const char* name = luaL_checkstring(L, 1);
+        bool isPack = luaL_optboolean(L, 2, false);
+
+        if (strlen(name) == 0)
+            luaL_error(L, "types.generic: generic name cannot be empty");
+
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeFunctionCall* call = s.call;
+        call->touchedGenerics = true;
+
+        if (isPack)
+        {
+            TypePackId& pack = call->genericPacks[name];
+
+            if (!pack)
+                pack = call->ctx->arena->addTypePack(GenericTypePack{call->ctx->scope.get(), name});
+
+            pushTypeHandle(L, s, {getGenericPackPlaceholder(s, pack), call->createdView});
+            return 1;
+        }
+
+        // Generics are resolved by name, so generics with the same name are the same generic
+        TypeId& generic = call->generics[name];
+
+        if (!generic)
+            generic = call->ctx->arena->addType(GenericType{call->ctx->scope.get(), name});
+
+        pushTypeHandle(L, s, {generic, call->createdView});
+        return 1;
+    }
+
     const char* name = luaL_checkstring(L, 1);
     bool isPack = luaL_optboolean(L, 2, false);
 
@@ -572,6 +2428,48 @@ static int getSingletonValue(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.value: expected 1 argument, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+
+        if (auto pt = get<PrimitiveType>(self->ty))
+        {
+            if (pt->type != PrimitiveType::NilType)
+                luaL_error(L, "type.value: expected self to be a singleton, but got %s instead", getTag(L, self->ty));
+
+            lua_pushnil(L);
+            return 1;
+        }
+
+        auto st = get<SingletonType>(self->ty);
+        if (!st)
+            luaL_error(L, "type.value: expected self to be a singleton, but got %s instead", getTag(L, self->ty));
+
+        if (auto bs = get<BooleanSingleton>(st))
+        {
+            lua_pushboolean(L, bs->value);
+            return 1;
+        }
+
+        // String singletons are shared, so each one's string is only interned once
+        if (auto ss = get<StringSingleton>(st))
+        {
+            int& ref = getTypeHandleState(L).singletonStrings[self->ty];
+
+            if (ref == 0)
+            {
+                lua_pushlstring(L, ss->value.c_str(), ss->value.length());
+                ref = lua_ref(L, -1);
+            }
+            else
+                lua_getref(L, ref);
+
+            return 1;
+        }
+
+        luaL_error(L, "type.value: can't call `value` method on `%s` type", getTag(L, self->ty));
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     if (auto tfpt = get<TypeFunctionPrimitiveType>(self))
@@ -612,6 +2510,55 @@ static int createOptional(lua_State* L)
     if (argumentCount != 1)
         luaL_error(L, "types.optional: expected 1 argument, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* argument = getTypeHandle(L, 1);
+
+        std::vector<TypeHandleKey> components;
+
+        if (auto ut = get<UnionType>(argument->ty))
+        {
+            components.reserve(ut->options.size() + 1);
+
+            for (TypeId option : ut->options)
+                components.push_back(resolveChildType(L, s, option, argument->view));
+        }
+        else
+            components.push_back({argument->ty, argument->view});
+
+        components.push_back({s.builtins->nilType, kGlobalView});
+
+        // Optional types of types equal types share are often made, like `types.optional(types.number)`, so they're cached
+        bool cacheable = true;
+
+        for (const TypeHandleKey& component : components)
+        {
+            if (component.second > kExternView)
+                cacheable = false;
+        }
+
+        std::vector<TypeId> options;
+        options.reserve(components.size());
+
+        for (const TypeHandleKey& component : components)
+            options.push_back(storeType(s, component, s.call->createdView));
+
+        if (cacheable)
+        {
+            TypeId& cached = s.optionals[options];
+
+            if (!cached)
+                cached = s.cacheArena->addType(UnionType{std::move(options)});
+
+            pushTypeHandle(L, s, {cached, kGlobalView});
+        }
+        else
+            pushTypeHandle(L, s, {s.call->ctx->arena->addType(UnionType{std::move(options)}), s.call->createdView});
+
+        return 1;
+    }
+
     TypeFunctionTypeId argument = getTypeUserData(L, 1);
 
     std::vector<TypeFunctionTypeId> components;
@@ -632,10 +2579,63 @@ static int createOptional(lua_State* L)
     return 1;
 }
 
+// Unions and intersections flatten their components and skip the type that doesn't change them, which is never or unknown
+template<typename T>
+static int pushCombinedType(lua_State* L, std::vector<TypeId> T::*components, TypeId identity)
+{
+    TypeHandleState& s = getTypeHandleState(L);
+    int argSize = lua_gettop(L);
+
+    std::vector<TypeHandleKey> parts;
+    parts.reserve(argSize);
+
+    int partArg = 0;
+    for (int i = 1; i <= argSize; i++)
+    {
+        TypeHandle* part = getTypeHandle(L, i);
+
+        if (auto combined = get<T>(part->ty))
+        {
+            for (TypeId component : combined->*components)
+                parts.push_back(resolveChildType(L, s, component, part->view));
+        }
+        else if (part->ty != identity)
+        {
+            parts.push_back({part->ty, part->view});
+            partArg = i;
+        }
+    }
+
+    if (parts.size() == 0)
+        pushTypeHandle(L, s, {identity, kGlobalView});
+    else if (parts.size() == 1)
+    {
+        if (partArg != 0)
+            lua_pushvalue(L, partArg);
+        else
+            pushTypeHandle(L, s, parts[0]);
+    }
+    else
+    {
+        T combined;
+        (combined.*components).reserve(parts.size());
+
+        for (const TypeHandleKey& part : parts)
+            (combined.*components).push_back(storeType(s, part, s.call->createdView));
+
+        pushTypeHandle(L, s, {s.call->ctx->arena->addType(std::move(combined)), s.call->createdView});
+    }
+
+    return 1;
+}
+
 // Luau: `types.unionof(...: type) -> type`
 // Returns the type instance representing union
 static int createUnion(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+        return pushCombinedType(L, &UnionType::options, getTypeHandleState(L).builtins->neverType);
+
     // get the number of arguments for union
     int argSize = lua_gettop(L);
 
@@ -668,6 +2668,9 @@ static int createUnion(lua_State* L)
 // Returns the type instance representing intersection
 static int createIntersection(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+        return pushCombinedType(L, &IntersectionType::parts, getTypeHandleState(L).builtins->unknownType);
+
     // get the number of arguments for intersection
     int argSize = lua_gettop(L);
 
@@ -696,6 +2699,18 @@ static int createIntersection(lua_State* L)
     return 1;
 }
 
+static void pushComponentsTable(lua_State* L, TypeHandleState& s, const std::vector<TypeId>& components, uint32_t view)
+{
+    int size = int(components.size());
+
+    lua_createtable(L, size, 0);
+    for (int i = 0; i < size; i++)
+    {
+        pushChildType(L, s, components[i], view);
+        lua_rawseti(L, -2, i + 1);
+    }
+}
+
 // Luau: `self:components() -> {type}`
 // Returns the components of union or intersection
 static int getComponents(lua_State* L)
@@ -703,6 +2718,26 @@ static int getComponents(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.components: expected 1 argument, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+
+        if (auto ut = get<UnionType>(self->ty))
+        {
+            pushComponentsTable(L, s, ut->options, self->view);
+            return 1;
+        }
+
+        if (auto it = get<IntersectionType>(self->ty))
+        {
+            pushComponentsTable(L, s, it->parts, self->view);
+            return 1;
+        }
+
+        luaL_error(L, "type.components: cannot call components of `%s` type", getTag(L, self->ty));
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfut = get<TypeFunctionUnionType>(self);
@@ -748,6 +2783,18 @@ static int createNegation(lua_State* L)
     if (argumentCount != 1)
         luaL_error(L, "types.negationof: expected 1 argument, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* arg = getTypeHandle(L, 1);
+
+        if (isTypeFunctionTable(arg->ty) || get<FunctionType>(arg->ty))
+            luaL_error(L, "types.negationof: cannot perform negation on `%s` type", getTag(L, arg->ty));
+
+        pushTypeHandle(L, s, {s.call->ctx->arena->addType(NegationType{storeTypeHandle(s, arg, s.call->createdView)}), s.call->createdView});
+        return 1;
+    }
+
     TypeFunctionTypeId arg = getTypeUserData(L, 1);
     if (get<TypeFunctionTableType>(arg) || get<TypeFunctionFunctionType>(arg))
         luaL_error(L, "types.negationof: cannot perform negation on `%s` type", getTag(L, arg).c_str());
@@ -764,6 +2811,18 @@ static int getNegatedValue(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.inner: expected 1 argument, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+
+        if (auto nt = get<NegationType>(self->ty))
+            pushChildType(L, getTypeHandleState(L), nt->ty, self->view);
+        else
+            luaL_error(L, "type.inner: cannot call inner method on non-negation type: `%s` type", getTag(L, self->ty));
+
+        return 1;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
 
@@ -782,6 +2841,80 @@ static int createTable(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount > 3)
         luaL_error(L, "types.newtable: expected 0-3 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeFunctionCall* call = s.call;
+
+        TableType::Props props;
+        if (lua_istable(L, 1))
+        {
+            lua_pushnil(L);
+            while (lua_next(L, 1) != 0)
+            {
+                const std::string& name = checkStringSingleton(L, -2, "types.newtable");
+
+                if (lua_istable(L, -1))
+                {
+                    getTypeField(L, s, -1, TypeField::Read);
+                    std::optional<TypeId> readTy;
+                    if (!lua_isnil(L, -1))
+                        readTy = storeTypeHandle(s, getTypeHandle(L, -1), call->createdView);
+                    lua_pop(L, 1);
+
+                    getTypeField(L, s, -1, TypeField::Write);
+                    std::optional<TypeId> writeTy;
+                    if (!lua_isnil(L, -1))
+                        writeTy = storeTypeHandle(s, getTypeHandle(L, -1), call->createdView);
+                    lua_pop(L, 1);
+
+                    // Properties without either type were dropped when deserializing
+                    if (readTy && writeTy)
+                        props[name] = Property::rw(*readTy, *writeTy);
+                    else if (readTy)
+                        props[name] = Property::readonly(*readTy);
+                    else if (writeTy)
+                        props[name] = Property::writeonly(*writeTy);
+                }
+                else
+                    props[name] = Property::rw(storeTypeHandle(s, getTypeHandle(L, -1), call->createdView));
+
+                lua_pop(L, 1);
+            }
+        }
+        else if (!lua_isnoneornil(L, 1))
+            luaL_typeerrorL(L, 1, "table");
+
+        std::optional<TableIndexer> indexer;
+        if (lua_istable(L, 2))
+        {
+            getTypeField(L, s, 2, TypeField::Index);
+            TypeId keyType = storeTypeHandle(s, getTypeHandle(L, -1), call->createdView);
+            lua_pop(L, 1);
+
+            getTypeField(L, s, 2, TypeField::ReadResult);
+            TypeId valueType = storeTypeHandle(s, getTypeHandle(L, -1), call->createdView);
+            lua_pop(L, 1);
+
+            indexer = TableIndexer(keyType, valueType);
+        }
+        else if (!lua_isnoneornil(L, 2))
+            luaL_typeerrorL(L, 2, "table");
+
+        TypeHandle* metatable = lua_isnoneornil(L, 3) ? nullptr : getTypeHandle(L, 3);
+        if (metatable && !isTypeFunctionTable(metatable->ty))
+            luaL_error(L, "types.newtable: expected to be given a table type as a metatable, but got %s instead", getTag(L, metatable->ty));
+
+        TypeArena* arena = call->ctx->arena;
+        TypeId table = arena->addType(TableType{std::move(props), indexer, TypeLevel{}, TableState::Sealed});
+
+        if (metatable)
+            table = arena->addType(MetatableType{table, storeTypeHandle(s, metatable, call->createdView)});
+
+        pushTypeHandle(L, s, {table, call->createdView});
+        return 1;
+    }
 
     // Parse prop
     TypeFunctionTableType::Props props{};
@@ -863,6 +2996,30 @@ static int setTableProp(lua_State* L)
     if (argumentCount < 2 || argumentCount > 3)
         luaL_error(L, "type.setproperty: expected 2-3 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!isTypeFunctionTable(self->ty))
+            luaL_error(L, "type.setproperty: expected self to be a table, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setproperty");
+
+        const std::string& name = checkStringSingleton(L, 2, "type.setproperty");
+        TableType* tt = mutableTableTypeOf(self->ty);
+
+        if (argumentCount == 2 || lua_isnil(L, 3))
+        {
+            tt->props.erase(name);
+            return 0;
+        }
+
+        TypeId value = storeTypeHandle(s, getTypeHandle(L, 3), self->view);
+        tt->props[name] = Property::rw(value, value);
+
+        return 0;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tftt = getMutable<TypeFunctionTableType>(self);
     if (!tftt)
@@ -899,6 +3056,46 @@ static int setReadTableProp(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount < 2 || argumentCount > 3)
         luaL_error(L, "type.setreadproperty: expected 2-3 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!isTypeFunctionTable(self->ty))
+            luaL_error(L, "type.setreadproperty: expected self to be a table, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setreadproperty");
+
+        const std::string& name = checkStringSingleton(L, 2, "type.setreadproperty");
+        TableType* tt = mutableTableTypeOf(self->ty);
+        auto iter = tt->props.find(name);
+
+        if (argumentCount == 2 || lua_isnil(L, 3))
+        {
+            // if it's read-only, remove it altogether
+            if (iter != tt->props.end() && iter->second.isReadOnly())
+                tt->props.erase(iter);
+            // but if it's not, just null out the read type.
+            else if (iter != tt->props.end())
+            {
+                iter->second.readTy = std::nullopt;
+                dropDocumentation(iter->second);
+            }
+
+            return 0;
+        }
+
+        TypeId value = storeTypeHandle(s, getTypeHandle(L, 3), self->view);
+        if (iter == tt->props.end())
+            tt->props[name] = Property::readonly(value);
+        else
+        {
+            iter->second.readTy = value;
+            dropDocumentation(iter->second);
+        }
+
+        return 0;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tftt = getMutable<TypeFunctionTableType>(self);
@@ -948,6 +3145,46 @@ static int setWriteTableProp(lua_State* L)
     if (argumentCount < 2 || argumentCount > 3)
         luaL_error(L, "type.setwriteproperty: expected 2-3 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!isTypeFunctionTable(self->ty))
+            luaL_error(L, "type.setwriteproperty: expected self to be a table, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setwriteproperty");
+
+        const std::string& name = checkStringSingleton(L, 2, "type.setwriteproperty");
+        TableType* tt = mutableTableTypeOf(self->ty);
+        auto iter = tt->props.find(name);
+
+        if (argumentCount == 2 || lua_isnil(L, 3))
+        {
+            // if it's write-only, remove it altogether
+            if (iter != tt->props.end() && iter->second.isWriteOnly())
+                tt->props.erase(iter);
+            // but if it's not, just null out the write type.
+            else if (iter != tt->props.end())
+            {
+                iter->second.writeTy = std::nullopt;
+                dropDocumentation(iter->second);
+            }
+
+            return 0;
+        }
+
+        TypeId value = storeTypeHandle(s, getTypeHandle(L, 3), self->view);
+        if (iter == tt->props.end())
+            tt->props[name] = Property::writeonly(value);
+        else
+        {
+            iter->second.writeTy = value;
+            dropDocumentation(iter->second);
+        }
+
+        return 0;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tftt = getMutable<TypeFunctionTableType>(self);
     if (!tftt)
@@ -988,10 +3225,51 @@ static int setWriteTableProp(lua_State* L)
     return 0;
 }
 
+// Shared by `self:readproperty()` and `self:writeproperty()`
+static int pushTablePropType(lua_State* L, const char* fname, bool read)
+{
+    int argumentCount = lua_gettop(L);
+    if (argumentCount != 2)
+        luaL_error(L, "%s: expected 2 arguments, but got %d", fname, argumentCount);
+
+    TypeHandle* self = getTypeHandle(L, 1);
+    if (!isTypeFunctionTable(self->ty))
+        luaL_error(L, "%s: expected self to be either a table, but got %s instead", fname, getTag(L, self->ty));
+
+    const std::string& name = checkStringSingleton(L, 2, fname);
+    const TableType* tt = tableTypeOf(self->ty);
+
+    if (!tt)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    auto iter = tt->props.find(name);
+    if (iter == tt->props.end())
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const std::optional<TypeId>& ty = read ? iter->second.readTy : iter->second.writeTy;
+    if (ty)
+        pushChildType(L, getTypeHandleState(L), *ty, self->view);
+    else
+        lua_pushnil(L);
+
+    return 1;
+}
+
 // Luau: `self:readproperty(key: type) -> type`
 // Returns the property of a table associated with the key
 static int readTableProp(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushTablePropType(L, "type.readproperty", /* read */ true);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 2)
         luaL_error(L, "type.readproperty: expected 2 arguments, but got %d", argumentCount);
@@ -1030,6 +3308,11 @@ static int readTableProp(lua_State* L)
 // Returns the property of a table associated with the key
 static int writeTableProp(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushTablePropType(L, "type.writeproperty", /* read */ false);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 2)
         luaL_error(L, "type.writeproperty: expected 2 arguments, but got %d", argumentCount);
@@ -1071,6 +3354,29 @@ static int setTableIndexer(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 3)
         luaL_error(L, "type.setindexer: expected 3 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!isTypeFunctionTable(self->ty))
+            luaL_error(L, "type.setindexer: expected self to be either a table, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setindexer");
+
+        TypeHandle* key = getTypeHandle(L, 2);
+        TypeHandle* value = getTypeHandle(L, 3);
+        TableType* tt = mutableTableTypeOf(self->ty);
+
+        if (get<NeverType>(key->ty))
+        {
+            tt->indexer = std::nullopt;
+            return 0;
+        }
+
+        tt->indexer = TableIndexer{storeTypeHandle(s, key, self->view), storeTypeHandle(s, value, self->view)};
+        return 0;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tftt = getMutable<TypeFunctionTableType>(self);
@@ -1114,6 +3420,37 @@ static int setTableMetatable(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 2)
         luaL_error(L, "type.setmetatable: expected 2 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!isTypeFunctionTable(self->ty))
+            luaL_error(L, "type.setmetatable: expected self to be a table, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setmetatable");
+
+        TypeHandle* arg = getTypeHandle(L, 2);
+        if (!isTypeFunctionTable(arg->ty))
+            luaL_error(L, "type.setmetatable: expected the argument to be a table, but got %s instead", getTag(L, arg->ty));
+
+        TypeId metatable = storeTypeHandle(s, arg, self->view);
+
+        if (MetatableType* mt = getMutable<MetatableType>(self->ty))
+        {
+            mt->metatable = metatable;
+            return 0;
+        }
+
+        // The table moves into a new type, so the type of the handle stays the same
+        TypeId table = s.call->ctx->arena->addType(std::move(*getMutable<TableType>(self->ty)));
+        asMutable(self->ty)->ty.emplace<MetatableType>(MetatableType{table, metatable});
+
+        if (ViewCopies* copies = s.views[self->view].copies.get())
+            copies->privateVersions[table] = table;
+
+        return 0;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
 
@@ -1287,6 +3624,108 @@ void pushTypePack(lua_State* L, TypeFunctionTypePackId tp)
     }
 }
 
+static std::pair<std::vector<TypeId>, std::vector<TypePackId>> buildGenerics(
+    lua_State* L,
+    TypeHandleState& s,
+    int idx,
+    const char* fname,
+    uint32_t destView
+)
+{
+    TypeFunctionCall* call = s.call;
+    std::vector<TypeId> types;
+    std::vector<TypePackId> packs;
+
+    if (lua_istable(L, idx))
+    {
+        lua_pushvalue(L, idx);
+
+        for (int i = 1; i <= lua_objlen(L, -1); i++)
+        {
+            lua_pushinteger(L, i);
+            lua_gettable(L, -2);
+
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                break;
+            }
+
+            TypeHandle* handle = getTypeHandle(L, -1);
+
+            if (!get<GenericType>(handle->ty))
+                luaL_error(L, "%s: table member was not a generic type", fname);
+
+            call->touchedGenerics = true;
+
+            if (const TypePackId* pack = call->placeholderPacks.find(handle->ty))
+                packs.push_back(*pack);
+            else
+            {
+                if (!packs.empty())
+                    luaL_error(L, "%s: generic type cannot follow a generic pack", fname);
+
+                types.push_back(storeTypeHandle(s, handle, destView));
+            }
+
+            lua_pop(L, 1);
+        }
+
+        lua_pop(L, 1);
+    }
+    else if (!lua_isnoneornil(L, idx))
+    {
+        luaL_typeerrorL(L, idx, "table");
+    }
+
+    return {types, packs};
+}
+
+static TypePackId buildTypePack(lua_State* L, TypeHandleState& s, int headIdx, int tailIdx, uint32_t destView)
+{
+    TypeArena* arena = s.call->ctx->arena;
+    std::vector<TypeId> head;
+
+    if (lua_istable(L, headIdx))
+    {
+        lua_pushvalue(L, headIdx);
+
+        for (int i = 1; i <= lua_objlen(L, -1); i++)
+        {
+            lua_pushinteger(L, i);
+            lua_gettable(L, -2);
+
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                break;
+            }
+
+            head.push_back(storeTypeHandle(s, getTypeHandle(L, -1), destView));
+            lua_pop(L, 1);
+        }
+
+        lua_pop(L, 1);
+    }
+
+    std::optional<TypePackId> tail;
+
+    if (!lua_isnoneornil(L, tailIdx))
+    {
+        TypeHandle* handle = getTypeHandle(L, tailIdx);
+
+        if (const TypePackId* pack = s.call->placeholderPacks.find(handle->ty))
+            tail = *pack;
+        else
+            tail = arena->addTypePack(VariadicTypePack{storeTypeHandle(s, handle, destView)});
+    }
+
+    if (head.size() == 0 && tail.has_value())
+        return *tail;
+
+    return arena->addTypePack(TypePack{std::move(head), tail});
+}
+
 // Luau: `types.newfunction(parameters: {head: {type}?, tail: type?}, returns: {head: {type}?, tail: type?}, generics: {type}?) -> type`
 // Returns the type instance representing a function
 static int createFunction(lua_State* L)
@@ -1294,6 +3733,52 @@ static int createFunction(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount > 3)
         luaL_error(L, "types.newfunction: expected 0-3 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeFunctionCall* call = s.call;
+        TypeArena* arena = call->ctx->arena;
+
+        TypePackId argTypes = nullptr;
+
+        if (lua_istable(L, 1))
+        {
+            getTypeField(L, s, 1, TypeField::Head);
+            getTypeField(L, s, 1, TypeField::Tail);
+
+            argTypes = buildTypePack(L, s, -2, -1, call->createdView);
+
+            lua_pop(L, 2);
+        }
+        else if (!lua_isnoneornil(L, 1))
+            luaL_typeerrorL(L, 1, "table");
+        else
+            argTypes = arena->addTypePack(TypePack{});
+
+        TypePackId retTypes = nullptr;
+
+        if (lua_istable(L, 2))
+        {
+            getTypeField(L, s, 2, TypeField::Head);
+            getTypeField(L, s, 2, TypeField::Tail);
+
+            retTypes = buildTypePack(L, s, -2, -1, call->createdView);
+
+            lua_pop(L, 2);
+        }
+        else if (!lua_isnoneornil(L, 2))
+            luaL_typeerrorL(L, 2, "table");
+        else
+            retTypes = arena->addTypePack(TypePack{});
+
+        auto [genericTypes, genericPacks] = buildGenerics(L, s, 3, "types.newfunction", call->createdView);
+
+        pushTypeHandle(
+            L, s, {arena->addType(FunctionType{std::move(genericTypes), std::move(genericPacks), argTypes, retTypes}), call->createdView}
+        );
+        return 1;
+    }
 
     TypeFunctionTypePackId argTypes = nullptr;
 
@@ -1350,6 +3835,22 @@ static int setFunctionParameters(lua_State* L)
     if (argumentCount > 3 || argumentCount < 1)
         luaL_error(L, "type.setparameters: expected 1-3, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!get<FunctionType>(self->ty))
+            luaL_error(L, "type.setparameters: expected self to be a function, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setparameters");
+
+        // Found after the check, as mutating an argument makes self see a copy of it
+        FunctionType* ft = getMutable<FunctionType>(self->ty);
+
+        ft->argTypes = buildTypePack(L, s, 2, 3, self->view);
+        return 0;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfft = getMutable<TypeFunctionFunctionType>(self);
     if (!tfft)
@@ -1363,6 +3864,48 @@ static int setFunctionParameters(lua_State* L)
     return 0;
 }
 
+static void pushPackTail(lua_State* L, TypeHandleState& s, TypePackId tail, uint32_t view)
+{
+    tail = follow(tail);
+
+    if (auto vtp = get<VariadicTypePack>(tail))
+        pushChildType(L, s, vtp->ty, view);
+    else if (get<GenericTypePack>(tail))
+        pushTypeHandle(L, s, {getGenericPackPlaceholder(s, tail), view});
+    else
+        luaL_error(L, "unsupported type pack type");
+}
+
+static void pushPackTable(lua_State* L, TypeHandleState& s, TypePackId tp, uint32_t view)
+{
+    tp = follow(tp);
+
+    if (auto pack = get<TypePack>(tp))
+    {
+        lua_createtable(L, 0, 2);
+
+        if (!pack->head.empty())
+        {
+            pushComponentsTable(L, s, pack->head, view);
+            setTypeField(L, s, TypeField::Head);
+        }
+
+        if (pack->tail)
+        {
+            pushPackTail(L, s, *pack->tail, view);
+            setTypeField(L, s, TypeField::Tail);
+        }
+    }
+    else if (get<VariadicTypePack>(tp) || get<GenericTypePack>(tp))
+    {
+        lua_createtable(L, 0, 1);
+        pushPackTail(L, s, tp, view);
+        setTypeField(L, s, TypeField::Tail);
+    }
+    else
+        luaL_error(L, "unsupported type pack type");
+}
+
 // Luau: `self:parameters() -> {head: {type}?, tail: type?}`
 // Returns the parameters of the function
 static int getFunctionParameters(lua_State* L)
@@ -1370,6 +3913,21 @@ static int getFunctionParameters(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.parameters: expected 1 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        auto ft = get<FunctionType>(self->ty);
+        if (!ft)
+            luaL_error(L, "type.parameters: expected self to be a function, but got %s instead", getTag(L, self->ty));
+
+        if (!ft->generics.empty() || !ft->genericPacks.empty())
+            s.call->touchedGenerics = true;
+
+        pushPackTable(L, s, ft->argTypes, self->view);
+        return 1;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfft = get<TypeFunctionFunctionType>(self);
@@ -1388,6 +3946,22 @@ static int setFunctionReturns(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount < 2 || argumentCount > 3)
         luaL_error(L, "type.setreturns: expected 1-3 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!get<FunctionType>(self->ty))
+            luaL_error(L, "type.setreturns: expected self to be a function, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setreturns");
+
+        // Found after the check, as mutating an argument makes self see a copy of it
+        FunctionType* ft = getMutable<FunctionType>(self->ty);
+
+        ft->retTypes = buildTypePack(L, s, 2, 3, self->view);
+        return 0;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfft = getMutable<TypeFunctionFunctionType>(self);
@@ -1410,6 +3984,21 @@ static int getFunctionReturns(lua_State* L)
     if (argumentCount != 1)
         luaL_error(L, "type.returns: expected 1 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        auto ft = get<FunctionType>(self->ty);
+        if (!ft)
+            luaL_error(L, "type.returns: expected self to be a function, but got %s instead", getTag(L, self->ty));
+
+        if (!ft->generics.empty() || !ft->genericPacks.empty())
+            s.call->touchedGenerics = true;
+
+        pushPackTable(L, s, ft->retTypes, self->view);
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfft = get<TypeFunctionFunctionType>(self);
     if (!tfft)
@@ -1423,6 +4012,31 @@ static int getFunctionReturns(lua_State* L)
 // Luau: `self:setgenerics(generics: {type}?)`
 static int setFunctionGenerics(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!get<FunctionType>(self->ty))
+            luaL_error(L, "type.setgenerics: expected self to be a function, but got %s instead", getTag(L, self->ty));
+
+        checkTypeMutable(L, s, self, "type.setgenerics");
+
+        // Found after the check, as mutating an argument makes self see a copy of it
+        FunctionType* ft = getMutable<FunctionType>(self->ty);
+
+        int argumentCount = lua_gettop(L);
+        if (argumentCount > 2)
+            luaL_error(L, "type.setgenerics: expected 2 arguments, but got %d", argumentCount);
+
+        s.call->touchedGenerics = true;
+
+        auto [genericTypes, genericPacks] = buildGenerics(L, s, 2, "types.setgenerics", self->view);
+        ft->generics = std::move(genericTypes);
+        ft->genericPacks = std::move(genericPacks);
+
+        return 0;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfft = getMutable<TypeFunctionFunctionType>(self);
     if (!tfft)
@@ -1447,6 +4061,35 @@ static int setFunctionGenerics(lua_State* L)
 // Luau: `self:generics() -> {type}`
 static int getFunctionGenerics(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        auto ft = get<FunctionType>(self->ty);
+        if (!ft)
+            luaL_error(L, "type.generics: expected self to be a function, but got %s instead", getTag(L, self->ty));
+
+        s.call->touchedGenerics = true;
+
+        lua_createtable(L, int(ft->generics.size() + ft->genericPacks.size()), 0);
+
+        int pos = 1;
+
+        for (TypeId generic : ft->generics)
+        {
+            pushChildType(L, s, generic, self->view);
+            lua_rawseti(L, -2, pos++);
+        }
+
+        for (TypePackId generic : ft->genericPacks)
+        {
+            pushTypeHandle(L, s, {getGenericPackPlaceholder(s, follow(generic)), self->view});
+            lua_rawseti(L, -2, pos++);
+        }
+
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfft = get<TypeFunctionFunctionType>(self);
     if (!tfft)
@@ -1473,10 +4116,35 @@ static int getFunctionGenerics(lua_State* L)
     return 1;
 }
 
+// Shared by `self:readparent()` and `self:writeparent()`, as extern types don't have separate read and write parents yet
+static int pushParentType(lua_State* L)
+{
+    int argumentCount = lua_gettop(L);
+    if (argumentCount != 1)
+        luaL_error(L, "type.parent: expected 1 arguments, but got %d", argumentCount);
+
+    TypeHandle* self = getTypeHandle(L, 1);
+    auto et = get<ExternType>(self->ty);
+    if (!et)
+        luaL_error(L, "type.parent: expected self to be a class, but got %s instead", getTag(L, self->ty));
+
+    if (!et->parent)
+        lua_pushnil(L);
+    else
+        pushChildType(L, getTypeHandleState(L), *et->parent, self->view);
+
+    return 1;
+}
+
 // Luau: `self:readparent() -> type`
 // Returns the read type of the class' parent
 static int getReadParent(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushParentType(L);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.parent: expected 1 arguments, but got %d", argumentCount);
@@ -1499,6 +4167,11 @@ static int getReadParent(lua_State* L)
 // Returns the write type of the class' parent
 static int getWriteParent(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushParentType(L);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.parent: expected 1 arguments, but got %d", argumentCount);
@@ -1521,6 +4194,31 @@ static int getWriteParent(lua_State* L)
 // Returns the name of the generic or 'nil' if the generic is unnamed
 static int getGenericName(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+        auto gt = get<GenericType>(self->ty);
+        if (!gt)
+            luaL_error(L, "type.name: expected self to be a generic, but got %s instead", getTag(L, self->ty));
+
+        // Generic packs are seen through a generic type standing in for them
+        if (const TypePackId* pack = getTypeHandleState(L).call->placeholderPacks.find(self->ty))
+        {
+            const GenericTypePack* gtp = get<GenericTypePack>(*pack);
+
+            if (gtp->explicitName)
+                lua_pushstring(L, gtp->name.c_str());
+            else
+                lua_pushnil(L);
+        }
+        else if (gt->explicitName)
+            lua_pushstring(L, gt->name.c_str());
+        else
+            lua_pushnil(L);
+
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfgt = get<TypeFunctionGenericType>(self);
     if (!tfgt)
@@ -1538,6 +4236,16 @@ static int getGenericName(lua_State* L)
 // Returns true if the generic is a pack
 static int getGenericIsPack(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+        if (!get<GenericType>(self->ty))
+            luaL_error(L, "type.ispack: expected self to be a generic, but got %s instead", getTag(L, self->ty));
+
+        lua_pushboolean(L, getTypeHandleState(L).call->placeholderPacks.contains(self->ty));
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     auto tfgt = get<TypeFunctionGenericType>(self);
     if (!tfgt)
@@ -1547,6 +4255,32 @@ static int getGenericIsPack(lua_State* L)
     return 1;
 }
 
+static void pushPropsTable(lua_State* L, TypeHandleState& s, const TableType::Props& props, uint32_t view)
+{
+    lua_createtable(L, int(props.size()), 0);
+
+    for (const auto& [name, prop] : props)
+    {
+        pushTypeHandle(L, s, {getCachedStringSingleton(s, name), kGlobalView});
+
+        lua_createtable(L, 0, int(prop.readTy.has_value()) + int(prop.writeTy.has_value()));
+
+        if (prop.readTy)
+        {
+            pushChildType(L, s, *prop.readTy, view);
+            setTypeField(L, s, TypeField::Read);
+        }
+
+        if (prop.writeTy)
+        {
+            pushChildType(L, s, *prop.writeTy, view);
+            setTypeField(L, s, TypeField::Write);
+        }
+
+        lua_settable(L, -3);
+    }
+}
+
 // Luau: `self:properties() -> {[type]: { read: type?, write: type? }}`
 // Returns the properties of a table or class type
 static int getProps(lua_State* L)
@@ -1554,6 +4288,30 @@ static int getProps(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.properties: expected 1 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+
+        if (isTypeFunctionTable(self->ty))
+        {
+            if (const TableType* tt = tableTypeOf(self->ty))
+                pushPropsTable(L, s, tt->props, self->view);
+            else
+                lua_createtable(L, 0, 0);
+
+            return 1;
+        }
+
+        if (auto et = get<ExternType>(self->ty))
+        {
+            pushPropsTable(L, s, et->props, self->view);
+            return 1;
+        }
+
+        luaL_error(L, "type.properties: expected self to be either a table or class, but got %s instead", getTag(L, self->ty));
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     if (auto tftt = get<TypeFunctionTableType>(self))
@@ -1623,10 +4381,73 @@ static int getProps(lua_State* L)
     luaL_error(L, "type.properties: expected self to be either a table or class, but got %s instead", getTag(L, self).c_str());
 }
 
+static const std::optional<TableIndexer>* indexerOf(TypeId ty)
+{
+    static const std::optional<TableIndexer> none;
+
+    if (isTypeFunctionTable(ty))
+    {
+        const TableType* tt = tableTypeOf(ty);
+        return tt ? &tt->indexer : &none;
+    }
+
+    if (auto et = get<ExternType>(ty))
+        return &et->indexer;
+
+    return nullptr;
+}
+
+// Shared by `self:indexer()`, `self:readindexer()` and `self:writeindexer()`
+static int pushIndexerTable(lua_State* L, const char* fname, const char* selfError, bool split)
+{
+    int argumentCount = lua_gettop(L);
+    if (argumentCount != 1)
+        luaL_error(L, "%s: expected 1 arguments, but got %d", fname, argumentCount);
+
+    TypeHandleState& s = getTypeHandleState(L);
+    TypeHandle* self = getTypeHandle(L, 1);
+
+    const std::optional<TableIndexer>* indexer = indexerOf(self->ty);
+    if (!indexer)
+        luaL_error(L, "%s: %s, but got %s instead", fname, selfError, getTag(L, self->ty));
+
+    if (!indexer->has_value())
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const TableIndexer& ti = **indexer;
+
+    lua_createtable(L, 0, split ? 3 : 2);
+    pushChildType(L, s, ti.indexType, self->view);
+    setTypeField(L, s, TypeField::Index);
+
+    if (split)
+    {
+        pushChildType(L, s, ti.indexResultType, self->view);
+        setTypeField(L, s, TypeField::ReadResult);
+        pushChildType(L, s, ti.indexResultType, self->view);
+        setTypeField(L, s, TypeField::WriteResult);
+    }
+    else
+    {
+        pushChildType(L, s, ti.indexResultType, self->view);
+        setTypeField(L, s, TypeField::Result);
+    }
+
+    return 1;
+}
+
 // Luau: `self:indexer() -> {index: type, readresult: type, writeresult: type}?`
 // Returns the indexer of a table or class type
 static int getIndexer(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushIndexerTable(L, "type.indexer", "self to be either a table or class", /* split */ true);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.indexer: expected 1 arguments, but got %d", argumentCount);
@@ -1677,6 +4498,11 @@ static int getIndexer(lua_State* L)
 // Returns the read indexer of a table or class type
 static int getReadIndexer(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushIndexerTable(L, "type.readindexer", "expected self to be either a table or class", /* split */ false);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.readindexer: expected 1 arguments, but got %d", argumentCount);
@@ -1723,6 +4549,11 @@ static int getReadIndexer(lua_State* L)
 // Returns the write indexer of a table or class type
 static int getWriteIndexer(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        return pushIndexerTable(L, "type.writeindexer", "expected self to be either a table or class", /* split */ false);
+    }
+
     int argumentCount = lua_gettop(L);
     if (argumentCount != 1)
         luaL_error(L, "type.writeindexer: expected 1 arguments, but got %d", argumentCount);
@@ -1773,6 +4604,34 @@ static int getMetatable(lua_State* L)
     if (argumentCount != 1)
         luaL_error(L, "type.metatable: expected 1 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+
+        if (isTypeFunctionTable(self->ty))
+        {
+            if (auto mt = get<MetatableType>(self->ty))
+                pushChildType(L, s, mt->metatable, self->view);
+            else
+                lua_pushnil(L);
+
+            return 1;
+        }
+
+        if (auto et = get<ExternType>(self->ty))
+        {
+            if (et->metatable)
+                pushChildType(L, s, *et->metatable, self->view);
+            else
+                lua_pushnil(L);
+
+            return 1;
+        }
+
+        luaL_error(L, "type.metatable: expected self to be a table or class, but got %s instead", getTag(L, self->ty));
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     if (auto tfmt = get<TypeFunctionTableType>(self))
     {
@@ -1807,6 +4666,15 @@ static int checkTag(lua_State* L)
     if (argumentCount != 2)
         luaL_error(L, "type.is: expected 2 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+        const char* arg = luaL_checkstring(L, 2);
+
+        lua_pushboolean(L, strcmp(getTag(L, self->ty), arg) == 0);
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     std::string arg = luaL_checkstring(L, 2);
 
@@ -1821,6 +4689,29 @@ static int isSubtypeOf(lua_State* L)
     int argumentCount = lua_gettop(L);
     if (argumentCount != 2)
         luaL_error(L, "type.issubtypeof: expected 2 arguments, but got %d", argumentCount);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+        TypeHandle* arg = getTypeHandle(L, 2);
+
+        TypeFunctionCall* call = s.call;
+        NotNull<TypeFunctionContext> ctx = call->ctx;
+
+        TypeId subTy = getTypeForSolver(L, s, self);
+        if (!subTy)
+            luaL_error(L, "failed to deserialize the self type");
+
+        TypeId superTy = getTypeForSolver(L, s, arg);
+        if (!superTy)
+            luaL_error(L, "failed to deserialize the argument type");
+
+        SubtypingResult result = ctx->subtyping->isSubtype(subTy, superTy, ctx->scope);
+
+        lua_pushboolean(L, static_cast<int>(result.isSubtype));
+        return 1;
+    }
 
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     TypeFunctionTypeId arg = getTypeUserData(L, 2);
@@ -1852,6 +4743,34 @@ static int deepCopy(lua_State* L)
     if (argumentCount != 1)
         luaL_error(L, "types.copy: expected 1 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* arg = getTypeHandle(L, 1);
+
+        // Types that can't be mutated are shared
+        if (!isStructuralType(arg->ty))
+        {
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
+        // Private types can still be mutated through the view they're in, so only they're copied now
+        TypeClones clones;
+        TypeId copy = cloneTypes(L, s, {arg->ty, arg->view}, clones, /* limited */ true);
+
+        if (!copy)
+            luaL_error(L, "types.copy: complexity limit reached during type copy");
+
+        // The copy is a view of its own, so its types are copied when they're mutated through it like an argument's
+        uint32_t view = uint32_t(s.views.size());
+        std::optional<uint32_t> copiedFrom = s.views[arg->view].copiedFrom;
+        s.views.push_back(TypeView{/* frozen */ false, /* created */ false, copy, copiedFrom ? copiedFrom : arg->view});
+
+        pushTypeHandle(L, s, {copy, view});
+        return 1;
+    }
+
     TypeFunctionTypeId arg = getTypeUserData(L, 1);
 
     TypeFunctionTypeId copy = deepClone(NotNull{getTypeFunctionRuntime(L)}, arg);
@@ -1871,6 +4790,17 @@ static int isEqualToType(lua_State* L)
     if (argumentCount != 2)
         luaL_error(L, "expected 2 arguments, but got %d", argumentCount);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+        TypeHandle* arg = getTypeHandle(L, 2);
+
+        TypeEquality equality;
+        equality.call = getTypeHandleState(L).call;
+        lua_pushboolean(L, equality.areEqual(self->ty, arg->ty));
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     TypeFunctionTypeId arg = getTypeUserData(L, 2);
 
@@ -1882,6 +4812,26 @@ static int isEqualToType(lua_State* L)
 // or other cases where the `__tostring` metamethod is invoked
 static int typeToString(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        TypeHandle* self = getTypeHandle(L, 1);
+
+        // Generics are only rebound when they're used, which can fail like deserializing did
+        TypeId selfTy = s.call->touchedGenerics ? TypeRebuilder{L, s}.rebuild({self->ty, self->view}) : self->ty;
+        if (!selfTy)
+            luaL_error(L, "failed to deserialize the self type");
+
+        // Types used to be stringified after being deserialized into types without names
+        ToStringOptions opts;
+        opts.hideTableNames = true;
+
+        std::string asString = toString(selfTy, opts);
+
+        lua_pushlstring(L, asString.data(), asString.size());
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
 
     TypeFunctionRuntimeBuilderState* runtimeBuilder = Luau::getTypeFunctionRuntime(L)->runtimeBuilder;
@@ -1925,6 +4875,34 @@ void registerTypesLibrary(lua_State* L)
 
     luaL_register(L, "types", methods);
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+
+        BuiltinTypes* builtins = s.builtins;
+
+        std::pair<const char*, TypeId> fields[] = {
+            {"unknown", builtins->unknownType},
+            {"never", builtins->neverType},
+            {"any", builtins->anyType},
+            {"boolean", builtins->booleanType},
+            {"number", builtins->numberType},
+            {"string", builtins->stringType},
+            {"thread", builtins->threadType},
+            {"buffer", builtins->bufferType},
+        };
+
+        // The types table keeps these userdatas alive, so every path to a builtin type reaches the same userdata
+        for (auto [name, ty] : fields)
+        {
+            pushTypeHandle(L, s, {ty, kGlobalView});
+            lua_setfield(L, -2, name);
+        }
+
+        lua_pop(L, 1);
+        return;
+    }
+
     // Set fields for type userdata
     for (luaL_Reg* l = fields; l->name; l++)
     {
@@ -1937,6 +4915,24 @@ void registerTypesLibrary(lua_State* L)
 
 static int typeUserdataIndex(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandle* self = getTypeHandle(L, 1);
+        const char* field = luaL_checkstring(L, 2);
+
+        if (strcmp(field, "tag") == 0)
+        {
+            pushTypeTag(L, getTypeHandleState(L), getTypeTag(L, self->ty));
+            return 1;
+        }
+
+        // The field is already a string, so looking it up with it saves interning it again
+        lua_pushvalue(L, lua_upvalueindex(1));
+        lua_pushvalue(L, 2);
+        lua_rawget(L, -2);
+        return 1;
+    }
+
     TypeFunctionTypeId self = getTypeUserData(L, 1);
     const char* field = luaL_checkstring(L, 2);
 
@@ -1953,6 +4949,39 @@ static int typeUserdataIndex(lua_State* L)
 
 void registerTypeUserData(lua_State* L)
 {
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeHandleState& s = getTypeHandleState(L);
+        s.builtins = getTypeFunctionRuntime(L)->builtinTypes;
+
+        for (const char* name : kTypeTagNames)
+        {
+            lua_pushstring(L, name);
+            s.tagStrings.push_back(lua_ref(L, -1));
+            lua_pop(L, 1);
+        }
+
+        for (const char* name : kTypeFieldNames)
+        {
+            lua_pushstring(L, name);
+            s.fieldStrings.push_back(lua_ref(L, -1));
+            lua_pop(L, 1);
+        }
+
+        // Global and extern views
+        s.views.push_back(TypeView{/* frozen */ true, /* created */ false});
+        s.views.push_back(TypeView{/* frozen */ true, /* created */ false});
+
+        // Weak-valued, so handles die with their userdatas
+        lua_createtable(L, 0, 0);
+        lua_createtable(L, 0, 1);
+        lua_pushstring(L, "v");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        s.userdataTableRef = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+
     luaL_Reg typeUserdataMethods[] = {
         {"is", checkTag},
 

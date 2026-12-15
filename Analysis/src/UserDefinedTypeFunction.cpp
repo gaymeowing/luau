@@ -13,6 +13,8 @@
 #include "lua.h"
 #include "lualib.h"
 
+LUAU_FASTFLAG(LuauUdtfUseSolverTypes)
+
 namespace Luau
 {
 
@@ -48,6 +50,25 @@ struct FindUserTypeFunctionBlockers : TypeOnceVisitor
     DenseHashSet<TypeId> blockingTypeMap;
     std::vector<TypeId> blockingTypes;
 
+    // Arguments aren't serialized with solver types, so unsupported types are found here
+    bool findUnsupported = false;
+    std::optional<TypeFunctionErrorData> unsupported;
+
+    // Free-standing generics in arguments, which are rebound like deserializing did
+    DenseHashSet<const void*> declaredGenerics;
+    std::vector<const void*> usedGenerics;
+
+    bool hasFreeGenerics() const
+    {
+        for (const void* generic : usedGenerics)
+        {
+            if (!declaredGenerics.contains(generic))
+                return true;
+        }
+
+        return false;
+    }
+
     explicit FindUserTypeFunctionBlockers(NotNull<TypeFunctionContext> ctx)
         : TypeOnceVisitor("FindUserTypeFunctionBlockers", /* skipBoundTypes */ true)
         , ctx(ctx)
@@ -64,17 +85,55 @@ struct FindUserTypeFunctionBlockers : TypeOnceVisitor
                 blockingTypes.push_back(ty);
             }
         }
+
+        if (findUnsupported && !unsupported && !isSupportedByTypeFunctions(ty))
+            unsupported = UnsupportedType{ty};
+
         return true;
     }
 
     bool visit(TypePackId tp) override
     {
+        // Bound packs aren't skipped like bound types are
+        if (findUnsupported && !unsupported && !isSupportedByTypeFunctions(follow(tp)))
+            unsupported = UnsupportedTypePack{tp};
+
         return true;
     }
 
     bool visit(TypeId ty, const ExternType&) override
     {
         return false;
+    }
+
+    bool visit(TypeId ty, const FunctionType& ft) override
+    {
+        if (findUnsupported)
+        {
+            for (TypeId generic : ft.generics)
+                declaredGenerics.insert(follow(generic));
+
+            for (TypePackId generic : ft.genericPacks)
+                declaredGenerics.insert(follow(generic));
+        }
+
+        return visit(ty);
+    }
+
+    bool visit(TypeId ty, const GenericType&) override
+    {
+        if (findUnsupported)
+            usedGenerics.push_back(ty);
+
+        return visit(ty);
+    }
+
+    bool visit(TypePackId tp, const GenericTypePack&) override
+    {
+        if (findUnsupported)
+            usedGenerics.push_back(tp);
+
+        return visit(tp);
     }
 };
 
@@ -106,6 +165,12 @@ static int evaluateTypeAliasCall(lua_State* L)
 
     for (int i = 0; i < argumentCount; i++)
     {
+        if (FFlag::LuauUdtfUseSolverTypes)
+        {
+            rawTypeArguments.push_back(getTypeFromUserData(L, i + 1));
+            continue;
+        }
+
         TypeFunctionTypeId tfty = getTypeUserData(L, i + 1);
         TypeId ty = deserialize(tfty, runtimeBuilder);
 
@@ -174,6 +239,12 @@ static int evaluateTypeAliasCall(lua_State* L)
     if (!result.errors.empty())
         luaL_error(L, "failed to reduce type function with: %s", toString(result.errors.front()).c_str());
 
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        pushAliasCallResult(L, follow(target));
+        return 1;
+    }
+
     TypeFunctionTypeId serializedTy = serialize(follow(target), runtimeBuilder);
 
     if (!runtimeBuilder->errors.empty())
@@ -216,14 +287,44 @@ TypeFunctionReductionResult<TypeId> userDefinedTypeFunction(
         return {ctx->builtins->errorType, Reduction::MaybeOk, {}, {}};
 
     FindUserTypeFunctionBlockers check{ctx};
+    check.findUnsupported = FFlag::LuauUdtfUseSolverTypes;
 
     for (auto typeParam : typeParams)
         check.traverse(follow(typeParam));
 
+    check.findUnsupported = false;
+
     // Check that our environment doesn't depend on any type aliases that are blocked
     for (auto& [name, definition] : typeFunction->userFuncData.environmentAlias)
     {
-        if (definition.first->typeParams.empty() && definition.first->typePackParams.empty())
+        if (!definition.first->typeParams.empty() || !definition.first->typePackParams.empty())
+            continue;
+
+        if (FFlag::LuauUdtfUseSolverTypes)
+        {
+            // Aliases stay unblocked once they are, so each is only checked until then
+            TypeId aliasTy = follow(definition.first->type);
+            DenseHashSet<TypeId>& readyAliases = ctx->typeFunctionRuntime->handleState.readyAliases;
+
+            if (readyAliases.contains(aliasTy))
+                continue;
+
+            FindUserTypeFunctionBlockers aliasCheck{ctx};
+            aliasCheck.traverse(aliasTy);
+
+            if (aliasCheck.blockingTypes.empty())
+                readyAliases.insert(aliasTy);
+
+            for (TypeId blocker : aliasCheck.blockingTypes)
+            {
+                if (!check.blockingTypeMap.contains(blocker))
+                {
+                    check.blockingTypeMap.insert(blocker);
+                    check.blockingTypes.push_back(blocker);
+                }
+            }
+        }
+        else
             check.traverse(follow(definition.first->type));
     }
 
@@ -262,6 +363,13 @@ TypeFunctionReductionResult<TypeId> userDefinedTypeFunction(
 
     ScopedAssign setRuntimeBuilder(ctx->typeFunctionRuntime->runtimeBuilder, runtimeBuilder.get());
     ScopedAssign enableReduction(ctx->normalizer->sharedState->reentrantTypeReduction, false);
+
+    TypeFunctionCall typeFunctionCall{ctx};
+    TypeFunctionCall* noViewCall = nullptr;
+    ScopedAssign setViewCall(FFlag::LuauUdtfUseSolverTypes ? ctx->typeFunctionRuntime->handleState.call : noViewCall, &typeFunctionCall);
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+        beginTypeFunctionCall(L, typeFunctionCall);
 
     // Build up the environment table of each function we have visible
     for (auto& [_, curr] : typeFunction->userFuncData.environmentFunction)
@@ -311,6 +419,17 @@ TypeFunctionReductionResult<TypeId> userDefinedTypeFunction(
                     // This is checked at the top of the function, and should still be true.
                     LUAU_ASSERT(!isPending(ty, ctx->solver));
 
+                    if (FFlag::LuauUdtfUseSolverTypes)
+                    {
+                        // Only register aliases that are representable in type environment
+                        if (std::optional<TypeFunctionError> error = pushAliasType(L, ty))
+                            runtimeBuilder->errors.push_back(std::move(*error));
+                        else
+                            lua_setfield(L, -2, name.c_str());
+
+                        continue;
+                    }
+
                     TypeFunctionTypeId serializedTy = serialize(ty, runtimeBuilder.get());
 
                     // Only register aliases that are representable in type environment
@@ -352,23 +471,37 @@ TypeFunctionReductionResult<TypeId> userDefinedTypeFunction(
     if (!runtimeBuilder->errors.empty())
         return {std::nullopt, Reduction::Erroneous, {}, {}, toString(runtimeBuilder->errors.front())};
 
-    // Push serialized arguments onto the stack
-    for (auto typeParam : typeParams)
+    if (FFlag::LuauUdtfUseSolverTypes)
     {
-        TypeId ty = follow(typeParam);
-        // This is checked at the top of the function, and should still be true.
-        LUAU_ASSERT(!isPending(ty, ctx->solver));
+        if (check.unsupported)
+            return {std::nullopt, Reduction::Erroneous, {}, {}, toString(TypeFunctionError{Location{}, *check.unsupported})};
 
-        TypeFunctionTypeId serializedTy = serialize(ty, runtimeBuilder.get());
+        if (check.hasFreeGenerics())
+            typeFunctionCall.touchedGenerics = true;
 
-        // Check if there were any more errors while serializing.
-        if (!runtimeBuilder->errors.empty())
-            return {std::nullopt, Reduction::Erroneous, {}, {}, toString(runtimeBuilder->errors.front())};
+        for (auto typeParam : typeParams)
+            pushArgumentType(L, follow(typeParam));
+    }
+    else
+    {
+        // Push serialized arguments onto the stack
+        for (auto typeParam : typeParams)
+        {
+            TypeId ty = follow(typeParam);
+            // This is checked at the top of the function, and should still be true.
+            LUAU_ASSERT(!isPending(ty, ctx->solver));
 
-        if (!serializedTy)
-            return {std::nullopt, Reduction::Erroneous, {}, {}, "Complexity limit reached when passing a type to a type function"};
+            TypeFunctionTypeId serializedTy = serialize(ty, runtimeBuilder.get());
 
-        allocTypeUserData(L, serializedTy->type);
+            // Check if there were any more errors while serializing.
+            if (!runtimeBuilder->errors.empty())
+                return {std::nullopt, Reduction::Erroneous, {}, {}, toString(runtimeBuilder->errors.front())};
+
+            if (!serializedTy)
+                return {std::nullopt, Reduction::Erroneous, {}, {}, "Complexity limit reached when passing a type to a type function"};
+
+            allocTypeUserData(L, serializedTy->type);
+        }
     }
 
 
@@ -399,6 +532,16 @@ TypeFunctionReductionResult<TypeId> userDefinedTypeFunction(
             format("'%s' type function: returned a non-type value", name.value),
             ctx->typeFunctionRuntime->messages
         };
+    }
+
+    if (FFlag::LuauUdtfUseSolverTypes)
+    {
+        TypeId retTy = finishTypeFunctionCall(L, 1);
+
+        if (!runtimeBuilder->errors.empty())
+            return {std::nullopt, Reduction::Erroneous, {}, {}, toString(runtimeBuilder->errors.front()), ctx->typeFunctionRuntime->messages};
+
+        return {retTy, Reduction::MaybeOk, {}, {}, std::nullopt, ctx->typeFunctionRuntime->messages};
     }
 
     TypeFunctionTypeId retTypeFunctionTypeId = getTypeUserData(L, 1);
