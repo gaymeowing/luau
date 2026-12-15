@@ -11,10 +11,9 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauExplicitTypeInstantiationSupport)
-LUAU_FASTFLAG(LuauTableFreezeCheckIsSubtype)
-LUAU_FASTFLAG(LuauSilenceDynamicFormatStringErrors)
-LUAU_FASTFLAG(LuauOverloadGetsInstantiated2)
+LUAU_FASTFLAG(LuauBufferVectorLibrary)
+LUAU_FASTFLAG(LuauEZAddBuiltins)
+LUAU_FASTFLAG(LuauNarrowSelectSignature)
 
 TEST_SUITE_BEGIN("BuiltinTests");
 
@@ -354,7 +353,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "lua_51_exported_globals_all_exist")
         local v_gcinfo = gcinfo
         local v_pairs = pairs
         local v_rawget = rawget
-        local v_loadstring = loadstring
+        --local v_loadstring = loadstring
         local v_ipairs = ipairs
         local v__VERSION = _VERSION
         --local v_dofile = dofile
@@ -391,9 +390,9 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "setmetatable_on_union_of_tables")
 
     LUAU_REQUIRE_NO_ERRORS(result);
     if (!FFlag::DebugLuauForceOldSolver)
-        CHECK("{ @metatable {  }, A } | { @metatable {  }, B }" == toString(requireTypeAlias("X")));
+        CHECK("setmetatable<A, {  }> | setmetatable<B, {  }>" == toString(requireTypeAlias("X")));
     else
-        CHECK("{ @metatable {|  |}, A } | { @metatable {|  |}, B }" == toString(requireTypeAlias("X")));
+        CHECK("setmetatable<A, {|  |}> | setmetatable<B, {|  |}>" == toString(requireTypeAlias("X")));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_insert_correctly_infers_type_of_array_2_args_overload")
@@ -464,7 +463,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_pack_reduce_2")
     LUAU_REQUIRE_NO_ERRORS(result);
     auto ty = requireType("t");
 
-    if (FFlag::LuauOverloadGetsInstantiated2 && !FFlag::DebugLuauForceOldSolver)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         // FIXME: This is a result of us solving for `table.pack` before we
         // generalize its arguments. After we've solved it, we end up
@@ -530,10 +529,25 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "buffer_is_a_type")
     CHECK("buffer" == toString(requireType("b")));
 }
 
+TEST_CASE_FIXTURE(BuiltinsFixture, "buffer_vector_functions_have_vector_types")
+{
+    ScopedFastFlag bufferVectorLibrary{FFlag::LuauBufferVectorLibrary, true};
+
+    CheckResult result = check(R"(
+        local b = buffer.create(24)
+        local v2 = buffer.readvectorf32x2(b, 0)
+        local v3 = buffer.readvectorf32x3(b, 0)
+        buffer.writevectorf32x2(b, 0, vector.create(1, 2))
+        buffer.writevectorf32x3(b, 0, vector.create(1, 2, 3))
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK("vector" == toString(requireType("v2")));
+    CHECK("vector" == toString(requireType("v3")));
+}
+
 TEST_CASE_FIXTURE(BuiltinsFixture, "coroutine_resume_anything_goes")
 {
-    DOES_NOT_PASS_NEW_SOLVER_GUARD();
-
     CheckResult result = check(R"(
         local function nifty(x, y)
             print(x, y)
@@ -991,6 +1005,35 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "select_on_variadic")
     CHECK_EQ("any", toString(requireType("c")));
 }
 
+TEST_CASE_FIXTURE(BuiltinsFixture, "select_rejects_arbitrary_strings")
+{
+    ScopedFastFlag builtins{FFlag::LuauEZAddBuiltins, true};
+    ScopedFastFlag flag{FFlag::LuauNarrowSelectSignature, true};
+
+    CheckResult result = check(R"(
+        select("invalid", 42)
+
+        local function f(index: string)
+            select(index, 42)
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "select_accepts_hash_string")
+{
+    ScopedFastFlag builtins{FFlag::LuauEZAddBuiltins, true};
+    ScopedFastFlag flag{FFlag::LuauNarrowSelectSignature, true};
+
+    CheckResult result = check(R"(
+        local value: number = select("#", 27)
+        local selected: string = select(1, "value")
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
 TEST_CASE_FIXTURE(BuiltinsFixture, "string_format_report_all_type_errors_at_correct_positions")
 {
     CheckResult result = check(R"(
@@ -1036,7 +1079,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "tonumber_returns_optional_number_type")
     {
         CHECK_EQ(
             "Expected this to be 'number', but got 'number?'; \n"
-            "the 2nd component of the union is `nil`, which is not a subtype of `number`",
+            "`nil` is not a subtype of `number`",
             toString(result.errors[0])
         );
     }
@@ -1670,14 +1713,16 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "string_find_should_not_crash")
 {
     ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
         local function StringSplit(input, separator)
             string.find(input, separator)
             if not separator then
                 separator = "%s+"
             end
         end
-    )"));
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_dot_clone_type_states")
@@ -1780,26 +1825,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "string_format_should_support_singleton_types
     REQUIRE(tm);
     CHECK_EQ(tm->wantedType, getBuiltins()->stringType);
     CHECK_EQ(tm->givenType, getBuiltins()->numberType);
-}
-
-// Remove this test with FFlagLuauSilenceDynamicFormatStringErrors.
-TEST_CASE_FIXTURE(BuiltinsFixture, "better_string_format_error_when_format_string_is_dynamic")
-{
-    ScopedFastFlag solver2{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag keepDynamicFormatString{FFlag::LuauSilenceDynamicFormatStringErrors, false};
-
-    CheckResult result = check(R"(
-        local fmt: string = "Hello, %s!"
-        print(string.format(fmt, "hello"))
-        print(string.format(fmt :: any, "hello")) -- no error
-    )");
-
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK_EQ(
-        "We cannot statically check the type of `string.format` when called with a format string that is not statically known.\n"
-        "If you'd like to use an unchecked `string.format` call, you can cast the format string to `any` using `:: any`.",
-        toString(result.errors[0])
-    );
 }
 
 TEST_CASE_FIXTURE(Fixture, "write_only_table_assertion")
@@ -1925,10 +1950,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "vector_lerp_should_not_crash")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "instantiation_works_on_builtins")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauExplicitTypeInstantiationSupport, true},
-    };
-
     CheckResult result = check(R"(
         local foo = table.create<<string>>(4)
         local bar = table.unpack<<string>>({})
@@ -1942,7 +1963,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "instantiation_works_on_builtins")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_on_any_should_not_error")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function foo(): any
@@ -1957,7 +1978,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_on_any_should_not_error")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_type_check_should_not_error")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function maybeFreeze(t: any)
@@ -1972,7 +1993,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_type_check_should_not_erro
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_no_args")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         table.freeze()
@@ -1984,7 +2005,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_no_args")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_type_pack_should_error")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         table.freeze({x = 5}, {y = "hello"})
@@ -1996,7 +2017,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_type_pack_should_error")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_variadic_any_should_not_error")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function bar(): ...any
@@ -2011,7 +2032,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_variadic_any_should_not_er
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_with_variadic_non_error_suppressing_should_error")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function bar(): ...string
@@ -2046,7 +2067,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "variadic_return_to_single_parameter_function
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_generic_pack")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function foo<T...>(...: T...)
@@ -2064,7 +2085,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_generic_pack")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "table_freeze_function")
 {
-    ScopedFastFlag sffs[] = {{FFlag::DebugLuauForceOldSolver, false}, {FFlag::LuauTableFreezeCheckIsSubtype, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         local function foo(f: () -> ())

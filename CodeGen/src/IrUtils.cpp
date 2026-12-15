@@ -7,20 +7,21 @@
 
 #include "BitUtils.h"
 #include "Luau/IrData.h"
+#include "Luau/SmallVector.h"
 #include "NativeState.h"
 
 #include "lua.h"
 #include "lnumutils.h"
 
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 #include <limits.h>
 #include <math.h>
 
-LUAU_FASTFLAG(LuauCodegenPropagateTagsAcrossChains2)
-LUAU_FASTFLAGVARIABLE(LuauCodegenConsistentHasResult)
-LUAU_FASTFLAG(LuauCodegenVmExitSync)
+LUAU_FASTFLAGVARIABLE(LuauCodegenIterativeKill)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -62,6 +63,10 @@ int getOpLength(LuauOpcode op)
     case LOP_NEWCLASSMEMBER:
     case LOP_CALLFB:
     case LOP_CMPPROTO:
+    case LOP_NEWCLASS:
+    case LOP_CONSTRUCT:
+    case LOP_GETPRIVATEFIELD:
+    case LOP_SETPRIVATEFIELD:
         return 2;
 
     default:
@@ -122,6 +127,8 @@ bool isFastCall(LuauOpcode op)
     case LOP_FASTCALL2:
     case LOP_FASTCALL2K:
     case LOP_FASTCALL3:
+    case LOP_FASTPCALL:
+    case LOP_FINCONSTRUCT:
         return true;
 
     default:
@@ -174,13 +181,14 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::STORE_POINTER:
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
-    case IrCmd::STORE_INT64:
     case IrCmd::STORE_VECTOR:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
     case IrCmd::CHECK_DIV_INT64:
+    case IrCmd::CALL_ATOMIC_GC:
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+    case IrCmd::CALL_ATOMIC_NOGC_BOXED:
         return IrValueKind::None;
-    case IrCmd::LOAD_INT64:
     case IrCmd::ADD_INT64:
     case IrCmd::SUB_INT64:
     case IrCmd::MUL_INT64:
@@ -270,6 +278,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::JUMP_IF_FALSY:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
+    case IrCmd::JUMP_CMP_INT64:
     case IrCmd::JUMP_EQ_POINTER:
     case IrCmd::JUMP_CMP_NUM:
     case IrCmd::JUMP_CMP_FLOAT:
@@ -289,6 +298,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
         return IrValueKind::Int;
     case IrCmd::TRY_CALL_FASTGETTM:
     case IrCmd::NEW_USERDATA:
+    case IrCmd::NEW_VECTOR:
         return IrValueKind::Pointer;
     case IrCmd::INT64_TO_NUM:
     case IrCmd::INT_TO_NUM:
@@ -307,6 +317,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
         return IrValueKind::Float;
     case IrCmd::FLOAT_TO_VEC:
     case IrCmd::TAG_VECTOR:
+    case IrCmd::UNTAG_VECTOR:
         return IrValueKind::Tvalue;
     case IrCmd::TRUNCATE_UINT:
         return IrValueKind::Int;
@@ -318,8 +329,11 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::INVOKE_FASTCALL:
         return IrValueKind::Int;
     case IrCmd::CHECK_FASTCALL_RES:
+    case IrCmd::INVOKE_FASTPCALL:
+    case IrCmd::INVOKE_NAMECALL:
     case IrCmd::DO_ARITH:
     case IrCmd::DO_LEN:
+    case IrCmd::CONSTRUCT:
     case IrCmd::GET_TABLE:
     case IrCmd::SET_TABLE:
     case IrCmd::GET_CACHED_IMPORT:
@@ -333,6 +347,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_READONLY:
     case IrCmd::CHECK_NO_METATABLE:
     case IrCmd::CHECK_SAFE_ENV:
+    case IrCmd::CHECK_YIELDABLE:
     case IrCmd::CHECK_ARRAY_SIZE:
     case IrCmd::CHECK_SLOT_MATCH:
     case IrCmd::CHECK_NODE_NO_NEXT:
@@ -344,6 +359,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_CMP_INT64:
     case IrCmd::INTERRUPT:
     case IrCmd::CHECK_GC:
+    case IrCmd::UPDATE_COUNTERS:
     case IrCmd::BARRIER_OBJ:
     case IrCmd::BARRIER_TABLE_BACK:
     case IrCmd::BARRIER_TABLE_FORWARD:
@@ -387,8 +403,11 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::BITCOUNTLZ_UINT:
     case IrCmd::BITCOUNTRZ_UINT:
     case IrCmd::BYTESWAP_UINT:
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
+    case IrCmd::CALL_ATOMIC_GC_GATED:
         return IrValueKind::Int;
     case IrCmd::INVOKE_LIBM:
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
         return IrValueKind::Double;
     case IrCmd::GET_TYPE:
     case IrCmd::GET_TYPEOF:
@@ -409,12 +428,25 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::BUFFER_WRITEF32:
     case IrCmd::BUFFER_WRITEF64:
     case IrCmd::BUFFER_WRITEI64:
+    case IrCmd::BUFFER_WRITEF32X4:
         return IrValueKind::None;
     case IrCmd::BUFFER_READF32:
         return IrValueKind::Float;
     case IrCmd::BUFFER_READF64:
         return IrValueKind::Double;
+    case IrCmd::BUFFER_READVECTOR:
+        return IrValueKind::Tvalue;
+    case IrCmd::BUFFER_WRITEVECTOR:
+        return IrValueKind::None;
+    case IrCmd::BUFFER_READF32X4:
+        return IrValueKind::Tvalue;
     case IrCmd::JUMP_CMP_PROTOID:
+        return IrValueKind::None;
+    case IrCmd::FALLBACK_NEWCLASS:
+    case IrCmd::FALLBACK_NEWCLASSMEMBER:
+    case IrCmd::FALLBACK_GETPRIVATEFIELD:
+    case IrCmd::FALLBACK_SETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
         return IrValueKind::None;
     }
 
@@ -443,6 +475,111 @@ IrValueKind getConstValueKind(const IrConst& constant)
     LUAU_UNREACHABLE();
 }
 
+struct KillAction
+{
+    enum class Kind
+    {
+        RemoveUse,
+        KillInst,
+        KillBlock,
+        KillRange,
+        FinishBlock,
+    };
+
+    Kind kind;
+    IrOp op;
+    uint32_t start;
+    uint32_t end;
+};
+
+static void killIter(IrFunction& function, KillAction initialAction)
+{
+    LUAU_ASSERT(FFlag::LuauCodegenIterativeKill);
+    SmallVector<KillAction, 8> actions{initialAction};
+
+    while (!actions.empty())
+    {
+        KillAction action = actions.back();
+        actions.pop_back();
+
+        switch (action.kind)
+        {
+        case KillAction::Kind::RemoveUse:
+            if (action.op.kind == IrOpKind::Inst)
+            {
+                IrInst& inst = function.instructions[action.op.index];
+
+                CODEGEN_ASSERT(inst.useCount);
+                inst.useCount--;
+
+                if (inst.useCount == 0 && !hasSideEffects(inst.cmd))
+                    actions.push_back({KillAction::Kind::KillInst, {}, action.op.index, 0});
+            }
+            else if (action.op.kind == IrOpKind::Block)
+            {
+                IrBlock& block = function.blocks[action.op.index];
+
+                CODEGEN_ASSERT(block.useCount);
+                block.useCount--;
+
+                // Entry block is never removed because it has an implicit use
+                if (block.useCount == 0 && action.op.index != 0)
+                    actions.push_back({KillAction::Kind::KillBlock, {}, action.op.index, 0});
+            }
+            break;
+        case KillAction::Kind::KillInst:
+        {
+            IrInst& inst = function.instructions[action.start];
+            CODEGEN_ASSERT(inst.useCount == 0);
+
+            inst.cmd = IrCmd::NOP;
+
+            for (size_t i = inst.ops.size(); i > 0; i--)
+                actions.push_back({KillAction::Kind::RemoveUse, inst.ops[i - 1], 0, 0});
+
+            inst.ops.clear();
+            break;
+        }
+        case KillAction::Kind::KillBlock:
+        {
+            IrBlock& block = function.blocks[action.start];
+            CODEGEN_ASSERT(block.useCount == 0);
+
+            block.kind = IrBlockKind::Dead;
+
+            actions.push_back({KillAction::Kind::FinishBlock, {}, action.start, 0});
+            actions.push_back({KillAction::Kind::KillRange, {}, block.start, block.finish});
+            break;
+        }
+        case KillAction::Kind::KillRange:
+        {
+            // Kill instructions in reverse order to avoid killing instructions that are still marked as used
+            if (action.start > action.end)
+                break;
+
+            CODEGEN_ASSERT(action.end < function.instructions.size());
+            IrInst& inst = function.instructions[action.end];
+
+            if (action.end > action.start)
+                actions.push_back({KillAction::Kind::KillRange, {}, action.start, action.end - 1});
+
+            // Do not force destruction of instructions that are still in use
+            // When the operands are released, the instruction will be released automatically
+            if (inst.cmd != IrCmd::NOP && inst.useCount == 0)
+                actions.push_back({KillAction::Kind::KillInst, {}, action.end, 0});
+            break;
+        }
+        case KillAction::Kind::FinishBlock:
+        {
+            IrBlock& block = function.blocks[action.start];
+            block.start = ~0u;
+            block.finish = ~0u;
+            break;
+        }
+        }
+    }
+}
+
 static void removeInstUse(IrFunction& function, uint32_t instIdx)
 {
     IrInst& inst = function.instructions[instIdx];
@@ -450,7 +587,7 @@ static void removeInstUse(IrFunction& function, uint32_t instIdx)
     CODEGEN_ASSERT(inst.useCount);
     inst.useCount--;
 
-    if (inst.useCount == 0)
+    if (inst.useCount == 0 && !hasSideEffects(inst.cmd))
         kill(function, inst);
 }
 
@@ -476,10 +613,17 @@ void addUse(IrFunction& function, IrOp op)
 
 void removeUse(IrFunction& function, IrOp op)
 {
-    if (op.kind == IrOpKind::Inst)
-        removeInstUse(function, op.index);
-    else if (op.kind == IrOpKind::Block)
-        removeBlockUse(function, op.index);
+    if (FFlag::LuauCodegenIterativeKill)
+    {
+        killIter(function, {KillAction::Kind::RemoveUse, op, 0, 0});
+    }
+    else
+    {
+        if (op.kind == IrOpKind::Inst)
+            removeInstUse(function, op.index);
+        else if (op.kind == IrOpKind::Block)
+            removeBlockUse(function, op.index);
+    }
 }
 
 bool isGCO(uint8_t tag)
@@ -503,6 +647,89 @@ bool isCustomUserdataBytecodeType(uint8_t ty)
 bool isExpectedOrUnknownBytecodeType(uint8_t ty, LuauBytecodeType expected)
 {
     return ty == LBC_TYPE_ANY || ty == expected;
+}
+
+static LuauBytecodeType getBytecodeTypeForTag(uint8_t tag)
+{
+    switch (tag)
+    {
+    case LUA_TNIL:
+        return LBC_TYPE_NIL;
+    case LUA_TBOOLEAN:
+        return LBC_TYPE_BOOLEAN;
+    case LUA_TLIGHTUSERDATA:
+        return LBC_TYPE_ANY; // Doesn't have an LBC mapping
+    case LUA_TNUMBER:
+        return LBC_TYPE_NUMBER;
+    case LUA_TVECTOR:
+        return LBC_TYPE_VECTOR;
+    case LUA_TSTRING:
+        return LBC_TYPE_STRING;
+    case LUA_TTABLE:
+        return LBC_TYPE_TABLE;
+    case LUA_TFUNCTION:
+        return LBC_TYPE_FUNCTION;
+    case LUA_TUSERDATA:
+        return LBC_TYPE_USERDATA;
+    case LUA_TTHREAD:
+        return LBC_TYPE_THREAD;
+    case LUA_TBUFFER:
+        return LBC_TYPE_BUFFER;
+    case LUA_TCLASS:
+        return LBC_TYPE_CLASS;
+    case LUA_TOBJECT:
+        return LBC_TYPE_OBJECT;
+    }
+
+    return LBC_TYPE_ANY;
+}
+
+LuauBytecodeType getTagFeedback(const IrFunction& function, int pcpos, int reg)
+{
+    const std::vector<BytecodeTagFeedback>& tags = function.feedback.tags;
+
+    auto it = std::lower_bound(
+        tags.begin(),
+        tags.end(),
+        uint32_t(pcpos),
+        [](const BytecodeTagFeedback& item, uint32_t pcpos)
+        {
+            return item.pcpos < pcpos;
+        }
+    );
+
+    // There could be multiple items at the position
+    for (; it != tags.end() && it->pcpos == uint32_t(pcpos); ++it)
+    {
+        if (it->reg == reg)
+            return getBytecodeTypeForTag(it->tag);
+    }
+
+    return LBC_TYPE_ANY;
+}
+
+std::optional<BytecodeUserdataFeedback> getUserdataFeedback(const IrFunction& function, int pcpos, int reg)
+{
+    const std::vector<BytecodeUserdataFeedback>& userdataTypes = function.feedback.userdataTypes;
+
+    auto it = std::lower_bound(
+        userdataTypes.begin(),
+        userdataTypes.end(),
+        uint32_t(pcpos),
+        [](const BytecodeUserdataFeedback& item, uint32_t pcpos)
+        {
+            return item.pcpos < pcpos;
+        }
+    );
+
+    // There could be multiple items at the position
+    for (; it != userdataTypes.end() && it->pcpos == uint32_t(pcpos); ++it)
+    {
+        if (it->reg == reg)
+            return *it;
+    }
+
+    return std::nullopt;
 }
 
 HostMetamethod tmToHostMetamethod(int tm)
@@ -545,44 +772,67 @@ HostMetamethod tmToHostMetamethod(int tm)
 
 void kill(IrFunction& function, IrInst& inst)
 {
-    CODEGEN_ASSERT(inst.useCount == 0);
+    if (FFlag::LuauCodegenIterativeKill)
+    {
+        uint32_t instIdx = uint32_t(&inst - function.instructions.data());
+        killIter(function, {KillAction::Kind::KillInst, {}, instIdx, 0});
+    }
+    else
+    {
+        CODEGEN_ASSERT(inst.useCount == 0);
 
-    inst.cmd = IrCmd::NOP;
+        inst.cmd = IrCmd::NOP;
 
-    for (auto& op : inst.ops)
-        removeUse(function, op);
-    inst.ops.clear();
+        for (auto& op : inst.ops)
+            removeUse(function, op);
+        inst.ops.clear();
+    }
 }
 
 void kill(IrFunction& function, uint32_t start, uint32_t end)
 {
-    // Kill instructions in reverse order to avoid killing instructions that are still marked as used
-    for (int i = int(end); i >= int(start); i--)
+    if (FFlag::LuauCodegenIterativeKill)
     {
-        CODEGEN_ASSERT(unsigned(i) < function.instructions.size());
-        IrInst& curr = function.instructions[i];
+        killIter(function, {KillAction::Kind::KillRange, {}, start, end});
+    }
+    else
+    {
+        // Kill instructions in reverse order to avoid killing instructions that are still marked as used
+        for (int i = int(end); i >= int(start); i--)
+        {
+            CODEGEN_ASSERT(unsigned(i) < function.instructions.size());
+            IrInst& curr = function.instructions[i];
 
-        if (curr.cmd == IrCmd::NOP)
-            continue;
+            if (curr.cmd == IrCmd::NOP)
+                continue;
 
-        // Do not force destruction of instructions that are still in use
-        // When the operands are released, the instruction will be released automatically
-        if (curr.useCount != 0)
-            continue;
+            // Do not force destruction of instructions that are still in use
+            // When the operands are released, the instruction will be released automatically
+            if (curr.useCount != 0)
+                continue;
 
-        kill(function, curr);
+            kill(function, curr);
+        }
     }
 }
 
 void kill(IrFunction& function, IrBlock& block)
 {
-    CODEGEN_ASSERT(block.useCount == 0);
+    if (FFlag::LuauCodegenIterativeKill)
+    {
+        uint32_t blockIdx = uint32_t(&block - function.blocks.data());
+        killIter(function, {KillAction::Kind::KillBlock, {}, blockIdx, 0});
+    }
+    else
+    {
+        CODEGEN_ASSERT(block.useCount == 0);
 
-    block.kind = IrBlockKind::Dead;
+        block.kind = IrBlockKind::Dead;
 
-    kill(function, block.start, block.finish);
-    block.start = ~0u;
-    block.finish = ~0u;
+        kill(function, block.start, block.finish);
+        block.start = ~0u;
+        block.finish = ~0u;
+    }
 }
 
 void replace(IrFunction& function, IrOp& original, IrOp replacement)
@@ -1080,8 +1330,6 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
                     sameValue = compare(function.intOp(OP_C(inst)), function.intOp(OP_D(inst)), IrCondition::Equal);
                 else if (function.tagOp(OP_B(inst)) == LUA_TNUMBER)
                     sameValue = compare(function.doubleOp(OP_C(inst)), function.doubleOp(OP_D(inst)), IrCondition::Equal);
-                else if (function.tagOp(OP_B(inst)) == LUA_TINTEGER)
-                    sameValue = compare(function.int64Op(OP_C(inst)), function.int64Op(OP_D(inst)), IrCondition::Equal);
                 else
                     CODEGEN_ASSERT(!"unsupported type");
 
@@ -1109,8 +1357,6 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
                     differentValue = compare(function.intOp(OP_C(inst)), function.intOp(OP_D(inst)), IrCondition::NotEqual);
                 else if (function.tagOp(OP_B(inst)) == LUA_TNUMBER)
                     differentValue = compare(function.doubleOp(OP_C(inst)), function.doubleOp(OP_D(inst)), IrCondition::NotEqual);
-                else if (function.tagOp(OP_B(inst)) == LUA_TINTEGER)
-                    differentValue = compare(function.int64Op(OP_C(inst)), function.int64Op(OP_D(inst)), IrCondition::NotEqual);
                 else
                     CODEGEN_ASSERT(!"unsupported type");
 
@@ -1137,6 +1383,15 @@ void foldConstants(IrBuilder& build, IrFunction& function, IrBlock& block, uint3
         if (OP_A(inst).kind == IrOpKind::Constant && OP_B(inst).kind == IrOpKind::Constant)
         {
             if (compare(function.intOp(OP_A(inst)), function.intOp(OP_B(inst)), conditionOp(OP_C(inst))))
+                replace(function, block, index, {IrCmd::JUMP, {OP_D(inst)}});
+            else
+                replace(function, block, index, {IrCmd::JUMP, {OP_E(inst)}});
+        }
+        break;
+    case IrCmd::JUMP_CMP_INT64:
+        if (OP_A(inst).kind == IrOpKind::Constant && OP_B(inst).kind == IrOpKind::Constant)
+        {
+            if (compare(function.int64Op(OP_A(inst)), function.int64Op(OP_B(inst)), conditionOp(OP_C(inst))))
                 replace(function, block, index, {IrCmd::JUMP, {OP_D(inst)}});
             else
                 replace(function, block, index, {IrCmd::JUMP, {OP_E(inst)}});
@@ -1790,18 +2045,9 @@ std::vector<uint32_t> getSortedBlockOrder(IrFunction& function)
             const IrBlock& a = function.blocks[idxA];
             const IrBlock& b = function.blocks[idxB];
 
-            if (FFlag::LuauCodegenVmExitSync)
-            {
-                // Place fallback blocks at the end followed by exit sync blocks
-                if (getBlockKindPriority(a.kind) != getBlockKindPriority(b.kind))
-                    return getBlockKindPriority(a.kind) < getBlockKindPriority(b.kind);
-            }
-            else
-            {
-                // Place fallback blocks at the end
-                if ((a.kind == IrBlockKind::Fallback) != (b.kind == IrBlockKind::Fallback))
-                    return (a.kind == IrBlockKind::Fallback) < (b.kind == IrBlockKind::Fallback);
-            }
+            // Place fallback blocks at the end followed by exit sync blocks
+            if (getBlockKindPriority(a.kind) != getBlockKindPriority(b.kind))
+                return getBlockKindPriority(a.kind) < getBlockKindPriority(b.kind);
 
             // Try to order by instruction order
             if (a.sortkey != b.sortkey)
@@ -1870,11 +2116,13 @@ void propagateTagsFromPredecessors(
     std::function<void(size_t, uint8_t)> setTag
 )
 {
-    CODEGEN_ASSERT(FFlag::LuauCodegenPropagateTagsAcrossChains2);
-
     uint32_t blockIdx = function.getBlockIndex(block);
 
     if (blockIdx >= function.cfg.predecessorsOffsets.size())
+        return;
+
+    // Entry block has an implicit edge as the function start and it has no tag info at that moment
+    if (function.entryBlock == blockIdx)
         return;
 
     BlockIteratorWrapper preds = predecessors(function.cfg, blockIdx);
@@ -1888,6 +2136,9 @@ void propagateTagsFromPredecessors(
 
     for (uint32_t predIdx : preds)
     {
+        if (function.blocks[predIdx].kind == IrBlockKind::Dead)
+            continue;
+
         if (predIdx >= numBlockExitTags)
             return;
 
@@ -1900,6 +2151,9 @@ void propagateTagsFromPredecessors(
 
     for (uint32_t predIdx : preds)
     {
+        if (function.blocks[predIdx].kind == IrBlockKind::Dead)
+            continue;
+
         const std::vector<uint8_t>& predTags = function.blockExitTags[predIdx];
 
         CODEGEN_ASSERT(minRegsKnown <= predTags.size());
@@ -1935,8 +2189,6 @@ std::optional<uint8_t> tryGetLuauTagForBcType(uint8_t bcType, bool ignoreOptiona
         return LUA_TBOOLEAN;
     case LBC_TYPE_NUMBER:
         return LUA_TNUMBER;
-    case LBC_TYPE_INTEGER:
-        return LUA_TINTEGER;
     case LBC_TYPE_STRING:
         return LUA_TSTRING;
     case LBC_TYPE_TABLE:
@@ -1951,6 +2203,10 @@ std::optional<uint8_t> tryGetLuauTagForBcType(uint8_t bcType, bool ignoreOptiona
         return LUA_TVECTOR;
     case LBC_TYPE_BUFFER:
         return LUA_TBUFFER;
+    case LBC_TYPE_CLASS:
+        return LUA_TCLASS;
+    case LBC_TYPE_OBJECT:
+        return LUA_TOBJECT;
     default:
         if (bcType >= LBC_TYPE_TAGGED_USERDATA_BASE && bcType < LBC_TYPE_TAGGED_USERDATA_END)
             return LUA_TUSERDATA;

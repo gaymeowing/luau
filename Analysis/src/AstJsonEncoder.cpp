@@ -8,7 +8,8 @@
 
 #include <math.h>
 
-LUAU_FASTFLAG(LuauConst2)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 
 namespace Luau
 {
@@ -133,21 +134,40 @@ struct AstJsonEncoder : public AstVisitor
 
     void writeString(std::string_view sv)
     {
-        // TODO escape more accurately?
         writeRaw("\"");
 
         for (char c : sv)
         {
-            if (c == '"')
+            switch (c)
+            {
+            case '"':
                 writeRaw("\\\"");
-            else if (c == '\\')
+                break;
+            case '\\':
                 writeRaw("\\\\");
-            else if (c < ' ')
-                writeRaw(format("\\u%04x", c));
-            else if (c == '\n')
+                break;
+            case '\b':
+                writeRaw("\\b");
+                break;
+            case '\f':
+                writeRaw("\\f");
+                break;
+            case '\n':
                 writeRaw("\\n");
-            else
-                writeRaw(c);
+                break;
+            case '\r':
+                writeRaw("\\r");
+                break;
+            case '\t':
+                writeRaw("\\t");
+                break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20)
+                    writeRaw(format("\\u%04x", static_cast<unsigned char>(c)));
+                else
+                    writeRaw(c);
+                break;
+            }
         }
 
         writeRaw("\"");
@@ -243,8 +263,7 @@ struct AstJsonEncoder : public AstVisitor
         else
             write("luauType", nullptr);
         write("name", local->name);
-        if (FFlag::LuauConst2)
-            write("isConst", local->isConst);
+        write("isConst", local->isConst);
         writeType("AstLocal");
         write("location", local->location);
         popComma(c);
@@ -307,18 +326,6 @@ struct AstJsonEncoder : public AstVisitor
         writeNode(
             node,
             "AstExprConstantNumber",
-            [&]()
-            {
-                write("value", node->value);
-            }
-        );
-    }
-
-    void write(class AstExprConstantInteger* node)
-    {
-        writeNode(
-            node,
-            "AstExprConstantInteger",
             [&]()
             {
                 write("value", node->value);
@@ -509,11 +516,11 @@ struct AstJsonEncoder : public AstVisitor
     {
         switch (kind)
         {
-        case AstExprTable::Item::List:
+        case AstExprTable::Item::Kind::List:
             return writeString("item");
-        case AstExprTable::Item::Record:
+        case AstExprTable::Item::Kind::Record:
             return writeString("record");
-        case AstExprTable::Item::General:
+        case AstExprTable::Item::Kind::General:
             return writeString("general");
         }
     }
@@ -526,7 +533,7 @@ struct AstJsonEncoder : public AstVisitor
         write("kind", item.kind);
         switch (item.kind)
         {
-        case AstExprTable::Item::List:
+        case AstExprTable::Item::Kind::List:
             write("value", item.value);
             break;
         default:
@@ -550,6 +557,10 @@ struct AstJsonEncoder : public AstVisitor
                 PROP(trueExpr);
                 PROP(hasElse);
                 PROP(falseExpr);
+                if (FFlag::LuauExperimentalIfLocalAnalysis && node->conditionLocal)
+                {
+                    write("conditionLocal", node->conditionLocal);
+                }
             }
         );
     }
@@ -583,11 +594,11 @@ struct AstJsonEncoder : public AstVisitor
     {
         switch (op)
         {
-        case AstExprUnary::Not:
+        case AstExprUnary::Op::Not:
             return writeString("Not");
-        case AstExprUnary::Minus:
+        case AstExprUnary::Op::Minus:
             return writeString("Minus");
-        case AstExprUnary::Len:
+        case AstExprUnary::Op::Len:
             return writeString("Len");
         }
     }
@@ -723,6 +734,10 @@ struct AstJsonEncoder : public AstVisitor
                 if (node->elsebody)
                     PROP(elsebody);
                 write("hasThen", node->thenLocation.has_value());
+                if (FFlag::LuauExperimentalIfLocalAnalysis && node->conditionLocal)
+                {
+                    write("conditionLocal", node->conditionLocal);
+                }
             }
         );
     }
@@ -737,6 +752,10 @@ struct AstJsonEncoder : public AstVisitor
                 PROP(condition);
                 PROP(body);
                 PROP(hasDo);
+                if (FFlag::LuauExperimentalWhileLocalAnalysis && node->conditionLocal)
+                {
+                    write("conditionLocal", node->conditionLocal);
+                }
             }
         );
     }
@@ -1000,6 +1019,8 @@ struct AstJsonEncoder : public AstVisitor
                     PROP(prefix);
                 if (node->prefixLocation)
                     write("prefixLocation", *node->prefixLocation);
+                if (node->prefixLocal)
+                    write("prefixLocal", node->prefixLocal);
                 PROP(name);
                 PROP(nameLocation);
                 PROP(parameters);

@@ -198,7 +198,6 @@ static const std::string kNames[] = {
     "intersectionof",
     "newtable",
     "newfunction",
-    "integer",
     "neg",
     "add",
     "sub",
@@ -217,10 +216,6 @@ static const std::string kNames[] = {
     "ule",
     "ugt",
     "uge",
-    "readinteger",
-    "writeinteger",
-    "mininteger",
-    "maxinteger",
 };
 
 static const std::string kTypes[] = {
@@ -229,7 +224,6 @@ static const std::string kTypes[] = {
     "buffer",
     "nil",
     "number",
-    "integer",
     "string",
     "thread",
     "vector",
@@ -297,14 +291,11 @@ static const BuiltinLibrary kBuiltinLibraries[] = {
     {"table", {"clear", "clone", "concat", "create", "find", "freeze", "insert", "isfrozen", "maxn", "move", "remove", "sort", "unpack"}},
     {"buffer", {"create",  "fromstring", "len",     "tostring", "copy",       "fill",        "readi8",      "readu8",      "writei8",
                 "writeu8", "readi16",    "readu16", "writei16", "writeu16",   "readi32",     "readu32",     "writei32",    "writeu32",
-                "readf32", "writef32",   "readf64", "writef64", "readstring", "writestring", "readinteger", "writeinteger"}},
+                "readf32", "writef32",   "readf64", "writef64", "readstring", "writestring"}},
     {"coroutine", {"close", "create", "isyieldable", "resume", "running", "status", "wrap", "yield"}},
     {"os", {"clock", "date", "difftime", "time"}},
     {"utf8", {"char", "codepoint", "codes", "len", "offset", "charpattern", "graphemes"}},
     {"vector", {"create", "magnitude", "normalize", "cross", "dot", "floor", "ceil", "abs", "sign", "clamp", "min", "max", "lerp"}},
-    {"integer", {"add", "sub",  "mul",    "div",    "idiv",    "udiv",    "mod",     "rem",     "urem",    "neg",     "create",  "clamp", "min",
-                 "max", "band", "bor",    "bxor",   "bnot",    "btest",   "bswap",   "lt",      "le",      "gt",      "ge",      "ult",   "ule",
-                 "ugt", "uge",  "lshift", "rshift", "arshift", "lrotate", "rrotate", "countlz", "countrz", "extract", "tonumber"}},
 };
 
 struct ProtoToLuau
@@ -321,11 +312,10 @@ struct ProtoToLuau
         std::vector<const luau::Name*> props;
     };
 
-    std::string source = "class _ end\n";
+    std::string source = "";
     std::vector<Function> functions;
     std::vector<Class> classes;
     bool types = false;
-    int blockDepth = -1;
 
     ProtoToLuau()
     {
@@ -364,7 +354,7 @@ struct ProtoToLuau
 
     void ident(const luau::GenericTypeName& name)
     {
-        source += char('A' + (name.index() % 26));
+        source += char('A' + (size_t(name.index()) % 26));
     }
 
     void ident(const luau::BuiltinTypeName& name)
@@ -424,8 +414,6 @@ struct ProtoToLuau
             print(expr.bool_());
         else if (expr.has_number())
             print(expr.number());
-        else if (expr.has_integer())
-            print(expr.integer());
         else if (expr.has_string())
             print(expr.string());
         else if (expr.has_local())
@@ -498,11 +486,6 @@ struct ProtoToLuau
     void print(const luau::ExprConstantNumber& expr)
     {
         source += std::to_string(expr.val());
-    }
-
-    void print(const luau::ExprConstantInteger& expr)
-    {
-        source += std::to_string(expr.val()) + "i";
     }
 
     void print(const luau::ExprConstantString& expr)
@@ -768,8 +751,11 @@ struct ProtoToLuau
 
     void print(const luau::ExprClassInst& expr, std::optional<size_t> classIndex = std::nullopt)
     {
-        if (classes.size() == 0)
-            source += "_ { }";
+        if (classes.empty())
+        {
+            source += "nil";
+            return;
+        }
 
         size_t index = classIndex.value_or(size_t(expr.index()) % classes.size());
         const Class& cls = classes[index];
@@ -869,7 +855,6 @@ struct ProtoToLuau
 
     void print(const luau::StatBlock& stat)
     {
-        blockDepth++;
         for (int i = 0; i < stat.body_size(); ++i)
         {
             if (stat.body(i).has_block())
@@ -878,8 +863,6 @@ struct ProtoToLuau
                 print(stat.body(i));
                 source += "end\n";
             }
-            else if (stat.body(i).has_class_() && blockDepth != 0)
-                continue; // Class declarations are only allowed at the top level
             else
             {
                 print(stat.body(i));
@@ -889,12 +872,17 @@ struct ProtoToLuau
                     break;
             }
         }
-        blockDepth--;
     }
 
     void print(const luau::StatIf& stat)
     {
         source += "if ";
+        if (stat.has_condition_local())
+        {
+            source += stat.condition_is_const() ? "const " : "local ";
+            print(stat.condition_local());
+            source += " = ";
+        }
         print(stat.cond());
         source += " then\n";
         print(stat.then());
@@ -919,6 +907,12 @@ struct ProtoToLuau
     void print(const luau::StatWhile& stat)
     {
         source += "while ";
+        if (stat.has_condition_local())
+        {
+            source += stat.condition_is_const() ? "const " : "local ";
+            print(stat.condition_local());
+            source += " = ";
+        }
         print(stat.cond());
         source += " do\n";
 
@@ -978,7 +972,13 @@ struct ProtoToLuau
 
     void print(const luau::StatLocal& stat)
     {
-        source += "local ";
+        if (stat.is_exported())
+            source += "export ";
+
+        if (stat.is_const())
+            source += "const ";
+        else
+            source += "local ";
 
         if (stat.vars_size() == 0)
             source += '_';
@@ -1129,7 +1129,13 @@ struct ProtoToLuau
 
     void print(const luau::StatLocalFunction& stat)
     {
-        source += "local function ";
+        if (stat.is_exported())
+            source += "export function ";
+        else if (stat.is_const())
+            source += "const function ";
+        else
+            source += "local function ";
+
         print(stat.var());
         function(stat.func());
         source += '\n';
@@ -1152,7 +1158,7 @@ struct ProtoToLuau
     {
         source += "local ";
         print(stat.var());
-        source += " = require(module" + std::to_string(stat.modulenum() % 2) + ")\n";
+        source += " = require(module" + std::to_string(size_t(stat.modulenum()) % 2) + ")\n";
     }
 
     void print(const luau::StatTypeFunction& stat)
@@ -1177,7 +1183,7 @@ struct ProtoToLuau
         source += "public ";
         ident(prop.name());
 
-        if (prop.has_type())
+        if (types && prop.has_type())
         {
             source += ':';
             print(prop.type());
@@ -1210,34 +1216,65 @@ struct ProtoToLuau
 
     void print(const luau::StatClass& stat)
     {
+        switch (stat.modifier())
+        {
+        case luau::DeclModifier::NONE:
+            break;
+        case luau::DeclModifier::LOCAL:
+            source += "local ";
+            break;
+        case luau::DeclModifier::CONST:
+            source += "const ";
+            break;
+        case luau::DeclModifier::EXPORT:
+            source += "export ";
+            break;
+        }
+
+        if (stat.is_open())
+            source += "open ";
+
         source += "class ";
-        print(stat.name());
+
+        if (stat.modifier() == luau::DeclModifier::NONE)
+        {
+            const luau::ClassLValue lValue = stat.lvalue();
+            if (lValue.has_local())
+                print(lValue.local());
+            else if (lValue.has_global())
+                print(lValue.global());
+        }
+        else
+            print(stat.name());
+
+        if (stat.has_extends() && !classes.empty())
+        {
+            source += " extends ";
+            print(*classes[size_t(stat.extends()) % classes.size()].name);
+        }
+
         source += '\n';
 
         std::vector<const luau::Name*> propNames;
 
-        for (size_t i = 0; i < stat.props_size(); ++i)
+        for (int i = 0; i < stat.members_size(); ++i)
         {
-            const luau::ClassProp& prop = stat.props(i);
-            propNames.emplace_back(&prop.name());
-            print(prop);
-            source += '\n';
-        }
-
-        for (size_t i = 0; i < stat.methods_size(); ++i)
-        {
-            print(stat.methods(i));
-            source += '\n';
+            const luau::ClassMember& member = stat.members(i);
+            if (member.has_prop())
+            {
+                const luau::ClassProp& prop = member.prop();
+                propNames.emplace_back(&prop.name());
+                print(prop);
+                source += '\n';
+            }
+            else if (member.has_method())
+            {
+                print(member.method());
+                source += '\n';
+            }
         }
 
         source += "end\n";
-
-        classes.emplace_back(Class{&stat.name(), std::move(propNames)});
-
-        print(stat.local());
-        source += " = ";
-        print(stat.inst(), classes.size() - 1);
-        source += '\n';
     }
 
     void print(const luau::Type& type)
@@ -1447,8 +1484,6 @@ struct ProtoToLuau
             print(lit.bool_());
         else if (lit.has_number())
             print(lit.number());
-        else if (lit.has_integer())
-            print(lit.integer());
         else if (lit.has_string())
             print(lit.string());
     }

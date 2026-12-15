@@ -7,6 +7,7 @@
 #include "Luau/IrBuilder.h"
 #include "Luau/IrDump.h"
 #include "Luau/IrUtils.h"
+#include "Luau/LogBuilder.h"
 #include "Luau/LoweringStats.h"
 #include "Luau/OptimizeConstProp.h"
 #include "Luau/OptimizeDeadStore.h"
@@ -41,6 +42,10 @@ inline void gatherFunctionsHelper(
     const bool root
 )
 {
+    // lazy-load stubs (luau_loadlazy) have no code yet; they run interpreted once built
+    if (proto->lazychunk)
+        return;
+
     if (results.size() <= size_t(proto->bytecodeid))
         results.resize(proto->bytecodeid + 1);
 
@@ -80,6 +85,7 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
 
 template<typename AssemblyBuilder, typename IrLowering>
 inline bool lowerImpl(
+    LogBuilder* logger,
     AssemblyBuilder& build,
     IrLowering& lowering,
     IrFunction& function,
@@ -101,10 +107,13 @@ inline bool lowerImpl(
 
     bool outputEnabled = options.includeAssembly || options.includeIr;
 
-    IrToStringContext ctx{build.text, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.proto};
+    std::string emptyLog;
+    IrToStringContext ctx{
+        logger ? logger->text : emptyLog, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.counterSets, function.proto
+    };
 
     // We use this to skip outlined fallback blocks from IR/asm text output
-    size_t textSize = build.text.length();
+    size_t textSize = ctx.result.length();
     uint32_t codeSize = build.getCodeSize();
     bool seenFallback = false;
 
@@ -130,7 +139,7 @@ inline bool lowerImpl(
         // If we want to skip fallback/exit code IR/asm, we'll record when those blocks start once we see them
         if ((block.kind == IrBlockKind::Fallback || block.kind == IrBlockKind::ExitSync) && !seenFallback)
         {
-            textSize = build.text.length();
+            textSize = ctx.result.length();
             codeSize = build.getCodeSize();
             seenFallback = true;
         }
@@ -138,7 +147,7 @@ inline bool lowerImpl(
         if (options.includeIr)
         {
             if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-                build.logAppend("# ");
+                logger->formatAppend("# ");
 
             toStringDetailed(ctx, block, blockIndex, options.includeUseInfo, options.includeCfgInfo, options.includeRegFlowInfo);
         }
@@ -168,9 +177,9 @@ inline bool lowerImpl(
             if (options.includeIr)
             {
                 if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-                    build.logAppend("# ");
+                    logger->formatAppend("# ");
 
-                build.logAppend("  implicit CHECK_SAFE_ENV exit(%u)\n", block.startpc);
+                logger->formatAppend("  implicit CHECK_SAFE_ENV exit(%u)\n", block.startpc);
             }
 
             CODEGEN_ASSERT(block.startpc != kBlockNoStartPc);
@@ -186,7 +195,7 @@ inline bool lowerImpl(
             // If IR instruction is the first one for the original bytecode, we can annotate it with source code text
             if (outputEnabled && options.annotator && bcLocation != ~0u)
             {
-                options.annotator(options.annotatorContext, build.text, bytecodeid, bcLocation);
+                options.annotator(options.annotatorContext, ctx.result, bytecodeid, bcLocation);
 
                 // If available, report inferred register tags
                 BytecodeTypes bcTypes = function.getBytecodeTypesAt(bcLocation);
@@ -195,7 +204,7 @@ inline bool lowerImpl(
                 {
                     toString(ctx.result, bcTypes, options.compilationOptions.userdataTypes);
 
-                    build.logAppend("\n");
+                    logger->formatAppend("\n");
                 }
             }
 
@@ -212,6 +221,14 @@ inline bool lowerImpl(
             // This also prevents them from getting into text output when that's enabled
             if (isPseudo(inst.cmd))
             {
+                // Process potential store location hint that existed at this location
+                if (const StoreLocationHint* hint = function.findStoreLocationHint(index))
+                {
+                    lowering.regs.currInstIdx = index;
+                    lowering.valueTracker.processStoreLocationHint(hint);
+                    lowering.regs.currInstIdx = kInvalidInstIdx;
+                }
+
                 CODEGEN_ASSERT(inst.useCount == 0);
                 continue;
             }
@@ -222,7 +239,7 @@ inline bool lowerImpl(
             if (options.includeIr)
             {
                 if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-                    build.logAppend("# ");
+                    logger->formatAppend("# ");
 
                 toStringDetailed(ctx, block, blockIndex, inst, index, options.includeUseInfo);
             }
@@ -273,7 +290,7 @@ inline bool lowerImpl(
         }
 
         if (options.includeIr && options.includeIrPrefix == IncludeIrPrefix::Yes)
-            build.logAppend("#\n");
+            logger->formatAppend("#\n");
 
         if (block.expectedNextBlock == ~0u)
             function.validRestoreOpBlocks.clear();
@@ -281,24 +298,25 @@ inline bool lowerImpl(
 
     if (!seenFallback)
     {
-        textSize = build.text.length();
+        textSize = ctx.result.length();
         codeSize = build.getCodeSize();
     }
 
     lowering.finishFunction();
 
-    if (outputEnabled && !options.includeOutlinedCode && textSize < build.text.size())
+    if (outputEnabled && !options.includeOutlinedCode && textSize < ctx.result.size())
     {
-        build.text.resize(textSize);
+        ctx.result.resize(textSize);
 
         if (options.includeAssembly)
-            build.logAppend("; skipping %u bytes of outlined code\n", unsigned((build.getCodeSize() - codeSize) * sizeof(build.code[0])));
+            logger->formatAppend("; skipping %u bytes of outlined code\n", unsigned((build.getCodeSize() - codeSize) * sizeof(build.code[0])));
     }
 
     return true;
 }
 
 inline bool lowerIr(
+    LogBuilder* logger,
     X64::AssemblyBuilderX64& build,
     IrBuilder& ir,
     const std::vector<uint32_t>& sortedBlocks,
@@ -310,12 +328,13 @@ inline bool lowerIr(
 {
     optimizeMemoryOperandsX64(ir.function);
 
-    X64::IrLoweringX64 lowering(build, helpers, ir.function, stats);
+    X64::IrLoweringX64 lowering(logger, build, helpers, ir.function, stats);
 
-    return lowerImpl(build, lowering, ir.function, sortedBlocks, proto->bytecodeid, options);
+    return lowerImpl(logger, build, lowering, ir.function, sortedBlocks, proto ? proto->bytecodeid : 0, options);
 }
 
 inline bool lowerIr(
+    LogBuilder* logger,
     A64::AssemblyBuilderA64& build,
     IrBuilder& ir,
     const std::vector<uint32_t>& sortedBlocks,
@@ -325,14 +344,15 @@ inline bool lowerIr(
     LoweringStats* stats
 )
 {
-    A64::IrLoweringA64 lowering(build, helpers, ir.function, stats);
+    A64::IrLoweringA64 lowering(logger, build, helpers, ir.function, stats);
 
-    return lowerImpl(build, lowering, ir.function, sortedBlocks, proto->bytecodeid, options);
+    return lowerImpl(logger, build, lowering, ir.function, sortedBlocks, proto ? proto->bytecodeid : 0, options);
 }
 
 template<typename AssemblyBuilder>
 inline bool lowerFunction(
     IrBuilder& ir,
+    LogBuilder* logger,
     AssemblyBuilder& build,
     ModuleHelpers& helpers,
     Proto* proto,
@@ -344,7 +364,7 @@ inline bool lowerFunction(
     ir.function.stats = stats;
     ir.function.recordCounters = options.compilationOptions.recordCounters;
 
-    if (options.compilationOptions.nopPadding)
+    if (options.compilationOptions.nopPadding && proto != nullptr)
         ir.function.jitRngState = jitRngSeed(uintptr_t(proto));
 
     killUnusedBlocks(ir.function);
@@ -423,7 +443,7 @@ inline bool lowerFunction(
         }
     }
 
-    bool result = lowerIr(build, ir, sortedBlocks, helpers, proto, options, stats);
+    bool result = lowerIr(logger, build, ir, sortedBlocks, helpers, proto, options, stats);
 
     if (!result)
         codeGenCompilationResult = CodeGenCompilationResult::CodeGenLoweringFailure;

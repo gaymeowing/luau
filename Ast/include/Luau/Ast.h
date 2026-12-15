@@ -75,6 +75,8 @@ struct AstLocal
     size_t functionDepth;
     size_t loopDepth;
     bool isConst;
+    // exported is only a property set after construction
+    bool isExported = false;
 
     AstType* annotation;
 
@@ -211,12 +213,12 @@ class AstAttr : public AstNode
 public:
     LUAU_RTTI(AstAttr)
 
-    enum Type
+    enum class Type
     {
         Checked,
         Native,
         Deprecated,
-        DebugNoinline,
+        NoInline,
         Unknown
     };
 
@@ -342,7 +344,6 @@ enum class ConstantNumberParseResult
     Malformed,
     BinOverflow,
     HexOverflow,
-    IntOverflow,
 };
 
 class AstExprConstantNumber : public AstExpr
@@ -358,24 +359,12 @@ public:
     ConstantNumberParseResult parseResult;
 };
 
-class AstExprConstantInteger : public AstExpr
-{
-public:
-    LUAU_RTTI(AstExprConstantInteger)
-
-    AstExprConstantInteger(const Location& location, int64_t value, ConstantNumberParseResult parseResult = ConstantNumberParseResult::Ok);
-
-    void visit(AstVisitor* visitor) override;
-
-    int64_t value;
-    ConstantNumberParseResult parseResult;
-};
 class AstExprConstantString : public AstExpr
 {
 public:
     LUAU_RTTI(AstExprConstantString)
 
-    enum QuoteStyle
+    enum class QuoteStyle
     {
         // A string created using double quotes or an interpolated string,
         // as in:
@@ -455,6 +444,7 @@ public:
         AstExpr* func,
         const AstArray<AstExpr*>& args,
         bool self,
+        bool tableCall,
         const AstArray<AstTypeOrPack>& explicitTypes,
         const Location& argLocation
     );
@@ -468,6 +458,7 @@ public:
     AstArray<AstTypeOrPack> typeArguments;
     AstArray<AstExpr*> args;
     bool self;
+    bool tableCall;
     Location argLocation;
 };
 
@@ -482,7 +473,8 @@ public:
         const AstName& index,
         const Location& indexLocation,
         const Position& opPosition,
-        char op
+        char op,
+        bool privateAccess = false
     );
 
     void visit(AstVisitor* visitor) override;
@@ -492,6 +484,8 @@ public:
     Location indexLocation;
     Position opPosition;
     char op = '.';
+    // Indicates a private field/method access made within a class method body
+    bool privateAccess = false;
 };
 
 class AstExprIndexExpr : public AstExpr
@@ -561,7 +555,7 @@ public:
 
     struct Item
     {
-        enum Kind
+        enum class Kind
         {
             List,    // foo, in which case key is a nullptr
             Record,  // foo=bar, in which case key is a AstExprConstantString
@@ -588,7 +582,7 @@ class AstExprUnary : public AstExpr
 public:
     LUAU_RTTI(AstExprUnary)
 
-    enum Op
+    enum class Op
     {
         Not,
         Minus,
@@ -663,6 +657,19 @@ public:
 
     AstExprIfElse(const Location& location, AstExpr* condition, bool hasThen, AstExpr* trueExpr, bool hasElse, AstExpr* falseExpr);
 
+    AstExprIfElse(
+        const Location& location,
+        AstExpr* condition,
+        bool hasThen,
+        AstExpr* trueExpr,
+        bool hasElse,
+        AstExpr* falseExpr,
+        AstLocal* conditionLocal,
+        bool conditionIsConst,
+        const std::optional<Location>& conditionKeywordLocation,
+        const std::optional<Location>& conditionEqualsLocation
+    );
+
     void visit(AstVisitor* visitor) override;
 
     AstExpr* condition;
@@ -670,6 +677,14 @@ public:
     AstExpr* trueExpr;
     bool hasElse;
     AstExpr* falseExpr;
+
+    // Active for 'if local' and 'if const' expressions; conditionLocal is bound to `condition` and in scope for trueExpr only
+    AstLocal* conditionLocal = nullptr;
+    bool conditionIsConst = false;
+    std::optional<Location> conditionKeywordLocation;
+
+    // Location of the `=` in an `if local`/`if const` binding
+    std::optional<Location> conditionEqualsLocation;
 };
 
 class AstExprInterpString : public AstExpr
@@ -694,7 +709,7 @@ class AstExprInstantiate : public AstExpr
 public:
     LUAU_RTTI(AstExprInstantiate)
 
-    AstExprInstantiate(const Location& location, AstExpr* expr, AstArray<AstTypeOrPack> typePack);
+    AstExprInstantiate(const Location& location, AstExpr* expr, AstArray<AstTypeOrPack> types);
 
     void visit(AstVisitor* visitor) override;
 
@@ -740,6 +755,19 @@ public:
         const std::optional<Location>& elseLocation
     );
 
+    AstStatIf(
+        const Location& location,
+        AstExpr* condition,
+        AstStatBlock* thenbody,
+        AstStat* elsebody,
+        const std::optional<Location>& thenLocation,
+        const std::optional<Location>& elseLocation,
+        AstLocal* conditionLocal,
+        bool conditionIsConst,
+        const std::optional<Location>& conditionKeywordLocation,
+        const std::optional<Location>& conditionEqualsLocation
+    );
+
     void visit(AstVisitor* visitor) override;
 
     AstExpr* condition;
@@ -750,6 +778,14 @@ public:
 
     // Active for 'elseif' as well
     std::optional<Location> elseLocation;
+
+    // Active for 'if local' and 'if const' statements
+    AstLocal* conditionLocal = nullptr;
+    bool conditionIsConst = false;
+    std::optional<Location> conditionKeywordLocation;
+
+    // Location of the `=` in an `if local`/`if const` binding
+    std::optional<Location> conditionEqualsLocation;
 };
 
 class AstStatWhile : public AstStat
@@ -759,6 +795,18 @@ public:
 
     AstStatWhile(const Location& location, AstExpr* condition, AstStatBlock* body, bool hasDo, const Location& doLocation);
 
+    AstStatWhile(
+        const Location& location,
+        AstExpr* condition,
+        AstStatBlock* body,
+        bool hasDo,
+        const Location& doLocation,
+        AstLocal* conditionLocal,
+        bool conditionIsConst,
+        const std::optional<Location>& conditionKeywordLocation,
+        const std::optional<Location>& conditionEqualsLocation
+    );
+
     void visit(AstVisitor* visitor) override;
 
     AstExpr* condition;
@@ -766,6 +814,14 @@ public:
 
     bool hasDo = false;
     Location doLocation;
+
+    // Active for `while local` and `while const`; conditionLocal is bound to `condition` and re-evaluated each iteration in scope for `body` only
+    AstLocal* conditionLocal = nullptr;
+    bool conditionIsConst = false;
+    std::optional<Location> conditionKeywordLocation;
+
+    // Location of the `=` in a `while local`/`while const` binding
+    std::optional<Location> conditionEqualsLocation;
 };
 
 class AstStatRepeat : public AstStat
@@ -844,8 +900,12 @@ public:
 
     AstArray<AstLocal*> vars;
     AstArray<AstExpr*> values;
-    bool isConst;
 
+    bool isConst = false;
+    bool isExported = false;
+
+    // if the StatLocal is being exported, this is the location of `const` or `local`
+    std::optional<Location> keywordLocation;
     std::optional<Location> equalsSignLocation;
 };
 
@@ -951,13 +1011,15 @@ class AstStatLocalFunction : public AstStat
 public:
     LUAU_RTTI(AstStatLocalFunction)
 
-    AstStatLocalFunction(const Location& location, AstLocal* name, AstExprFunction* func, bool isConst = false);
+    AstStatLocalFunction(const Location& location, AstLocal* name, AstExprFunction* func, bool isConst, Position constKeywordBegin);
 
     void visit(AstVisitor* visitor) override;
 
     AstLocal* name;
     AstExprFunction* func;
     bool isConst;
+    // Position of the `const` keyword; Position::missing() when isConst is false.
+    Position constKeywordBegin;
 };
 
 class AstStatTypeAlias : public AstStat
@@ -1089,6 +1151,12 @@ struct AstDeclaredExternTypeProperty
     AstTableAccess access = AstTableAccess::ReadWrite;
 };
 
+enum class AstClassAccess
+{
+    Public,
+    Private,
+};
+
 struct AstClassProperty
 {
     Location qualifierLocation;
@@ -1096,15 +1164,18 @@ struct AstClassProperty
     Location nameLocation;
     std::optional<Location> typeColonLocation = std::nullopt;
     AstType* ty = nullptr;
+    AstClassAccess access = AstClassAccess::Public;
 };
 
 struct AstClassMethod
 {
+    // Methods with no access modifiers are public by default.
     std::optional<Location> qualifierLocation;
     Location keywordLocation;
     AstName functionName;
     Location nameLocation;
-    AstExprFunction* function;
+    AstExprFunction* function = nullptr;
+    AstClassAccess access = AstClassAccess::Public;
 };
 
 using AstClassMember = Variant<AstClassProperty, AstClassMethod>;
@@ -1114,13 +1185,40 @@ class AstStatClass : public AstStat
 public:
     LUAU_RTTI(AstStatClass)
 
-    AstLocal* name;
-    AstArray<AstClassMember> members;
-    bool exported;
+    // Neither functions nor classes currently support `export const` declarations, so we use an enum here
+    enum class DeclModifier
+    {
+        None,
+        Local,
+        Const,
+        Export
+    };
 
-    AstStatClass(const Location& location, AstLocal* name, AstArray<AstClassMember> members, bool exported);
+    // exprName is populated if declModifier is None, otherwise localName is populated
+    union
+    {
+        AstExpr* exprName;
+        AstLocal* localName;
+    };
+    AstExpr* super;
+    AstArray<AstClassMember> members;
+    DeclModifier declModifier;
+    bool open;
+
+    AstStatClass(
+        const Location& location,
+        AstExpr* exprName,
+        AstLocal* localName,
+        AstExpr* super,
+        AstArray<AstClassMember> members,
+        DeclModifier declModifier,
+        bool open
+    );
 
     void visit(AstVisitor* visitor) override;
+
+    AstName getName() const;
+    Location getNameLocation() const;
 };
 
 struct AstTableIndexer
@@ -1181,7 +1279,8 @@ public:
         std::optional<Location> prefixLocation,
         const Location& nameLocation,
         bool hasParameterList = false,
-        const AstArray<AstTypeOrPack>& parameters = {}
+        const AstArray<AstTypeOrPack>& parameters = {},
+        AstLocal* prefixLocal = nullptr
     );
 
     void visit(AstVisitor* visitor) override;
@@ -1189,6 +1288,7 @@ public:
     bool hasParameterList;
     std::optional<AstName> prefix;
     std::optional<Location> prefixLocation;
+    AstLocal* prefixLocal = nullptr;
     AstName name;
     Location nameLocation;
     AstArray<AstTypeOrPack> parameters;
@@ -1465,10 +1565,6 @@ public:
         return visit(static_cast<AstExpr*>(node));
     }
     virtual bool visit(class AstExprConstantNumber* node)
-    {
-        return visit(static_cast<AstExpr*>(node));
-    }
-    virtual bool visit(class AstExprConstantInteger* node)
     {
         return visit(static_cast<AstExpr*>(node));
     }

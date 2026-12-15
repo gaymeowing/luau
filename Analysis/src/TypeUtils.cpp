@@ -12,8 +12,9 @@
 #include "Luau/TypePack.h"
 
 #include <algorithm>
+#include <optional>
 
-LUAU_FASTFLAG(LuauBidirectionalInferenceBetterUnionHandling)
+LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 
 namespace Luau
 {
@@ -23,24 +24,45 @@ bool inConditional(const TypeContext& context)
     return context == TypeContext::Condition;
 }
 
+namespace
+{
+
+struct OccursCheck : IterativeTypeVisitor
+{
+    TypeId needle;
+    bool found = false;
+
+    explicit OccursCheck(TypeId needle)
+        : IterativeTypeVisitor("OccursCheck", /* skipBoundTypes */ true)
+        , needle(needle)
+    {
+        LUAU_ASSERT((is<BlockedType, PendingExpansionType>(needle)));
+    }
+
+    bool visit(TypeId ty) override
+    {
+        found |= ty == needle;
+        return false;
+    }
+
+    bool visit(TypeId, const UnionType&) override
+    {
+        return true;
+    }
+
+    bool visit(TypeId, const IntersectionType&) override
+    {
+        return true;
+    }
+};
+
+} // namespace
+
 bool occursCheck(TypeId needle, TypeId haystack)
 {
-    LUAU_ASSERT(get<BlockedType>(needle) || get<PendingExpansionType>(needle));
-    haystack = follow(haystack);
-
-    auto checkHaystack = [needle](TypeId haystack)
-    {
-        return occursCheck(needle, haystack);
-    };
-
-    if (needle == haystack)
-        return true;
-    else if (auto ut = get<UnionType>(haystack))
-        return std::any_of(begin(ut), end(ut), checkHaystack);
-    else if (auto it = get<IntersectionType>(haystack))
-        return std::any_of(begin(it), end(it), checkHaystack);
-
-    return false;
+    OccursCheck oc{needle};
+    oc.run(haystack);
+    return oc.found;
 }
 
 std::optional<TypeId> findMetatableEntry(
@@ -202,13 +224,7 @@ std::pair<size_t, std::optional<size_t>> getParameterExtents(const TxnLog* log, 
         return {minCount, minCount + optionalCount};
 }
 
-TypePack extendTypePack(
-    TypeArena& arena,
-    NotNull<BuiltinTypes> builtinTypes,
-    TypePackId pack,
-    size_t length,
-    std::vector<std::optional<TypeId>> overrides
-)
+TypePack extendTypePack(TypeArena& arena, NotNull<BuiltinTypes> builtinTypes, TypePackId pack, size_t length)
 {
     TypePack result;
 
@@ -274,27 +290,25 @@ TypePack extendTypePack(
             trackInteriorFreeTypePack(ftp->scope, *newPack.tail);
 
             result.tail = newPack.tail;
-            size_t overridesIndex = 0;
             while (result.head.size() < length)
             {
                 TypeId t;
-                if (overridesIndex < overrides.size() && overrides[overridesIndex])
-                {
-                    t = *overrides[overridesIndex];
-                }
-                else
-                {
-                    FreeType ft{ftp->scope, builtinTypes->neverType, builtinTypes->unknownType, ftp->polarity};
-                    t = arena.addType(ft);
-                    trackInteriorFreeType(ftp->scope, t);
-                }
+                FreeType ft{ftp->scope, builtinTypes->neverType, builtinTypes->unknownType, ftp->polarity};
+                t = arena.addType(ft);
+                trackInteriorFreeType(ftp->scope, t);
 
                 newPack.head.push_back(t);
                 result.head.push_back(newPack.head.back());
-                overridesIndex++;
             }
 
-            asMutable(pack)->ty.emplace<TypePack>(std::move(newPack));
+            if (FFlag::LuauTraverseScopeToFunction)
+            {
+                emplaceTypePack<BoundTypePack>(asMutable(pack), arena.addTypePack(std::move(newPack)));
+            }
+            else
+            {
+                asMutable(pack)->ty.emplace<TypePack>(std::move(newPack));
+            }
 
             return result;
         }
@@ -510,7 +524,7 @@ private:
     NotNull<std::vector<TypeId>> toBlock_;
 };
 
-std::vector<TypeId> findBlockedArgTypesIn(AstExprCall* expr, NotNull<DenseHashMap<const AstExpr*, TypeId>> astTypes)
+std::vector<TypeId> findBlockedArgTypesIn_DEPRECATED(AstExprCall* expr, NotNull<DenseHashMap<const AstExpr*, TypeId>> astTypes)
 {
     std::vector<TypeId> toBlock;
     BlockedTypeInLiteralVisitor v{astTypes, NotNull{&toBlock}};
@@ -564,84 +578,6 @@ bool fastIsSubtype(TypeId subTy, TypeId superTy)
     return r == Relation::Coincident || r == Relation::Superset;
 }
 
-std::optional<TypeId> extractMatchingTableType_DEPRECATED(std::vector<TypeId>& tables, TypeId exprType, NotNull<BuiltinTypes> builtinTypes)
-{
-    LUAU_ASSERT(!FFlag::LuauBidirectionalInferenceBetterUnionHandling);
-    if (tables.empty())
-        return std::nullopt;
-
-    const TableType* exprTable = get<TableType>(follow(exprType));
-    if (!exprTable)
-        return std::nullopt;
-
-    size_t tableCount = 0;
-    std::optional<TypeId> firstTable;
-
-    for (TypeId ty : tables)
-    {
-        ty = follow(ty);
-        if (auto tt = get<TableType>(ty))
-        {
-            // If the expected table has a key whose type is a string or boolean
-            // singleton and the corresponding exprType property does not match,
-            // then skip this table.
-
-            if (!firstTable)
-                firstTable = ty;
-            ++tableCount;
-
-            for (const auto& [name, expectedProp] : tt->props)
-            {
-                if (!expectedProp.readTy)
-                    continue;
-
-                const TypeId expectedType = follow(*expectedProp.readTy);
-
-                auto st = get<SingletonType>(expectedType);
-                if (!st)
-                    continue;
-
-                auto it = exprTable->props.find(name);
-                if (it == exprTable->props.end())
-                    continue;
-
-                const auto& [_name, exprProp] = *it;
-
-                if (!exprProp.readTy)
-                    continue;
-
-                const TypeId propType = follow(*exprProp.readTy);
-
-                const FreeType* ft = get<FreeType>(propType);
-
-                if (ft && get<SingletonType>(ft->lowerBound))
-                {
-                    if (fastIsSubtype(builtinTypes->booleanType, ft->upperBound) && fastIsSubtype(expectedType, builtinTypes->booleanType))
-                    {
-                        return ty;
-                    }
-
-                    if (fastIsSubtype(builtinTypes->stringType, ft->upperBound) && fastIsSubtype(expectedType, ft->lowerBound))
-                    {
-                        return ty;
-                    }
-                }
-
-                if (fastIsSubtype(propType, expectedType))
-                    return ty;
-            }
-        }
-    }
-
-    if (tableCount == 1)
-    {
-        LUAU_ASSERT(firstTable);
-        return firstTable;
-    }
-
-    return std::nullopt;
-}
-
 /**
  * There is a tension with how we encode tables and how we _want_ them to be
  * typechecked. The classic example is:
@@ -662,9 +598,8 @@ std::optional<TypeId> extractMatchingTableType_DEPRECATED(std::vector<TypeId>& t
  * world in which subtyping selects the correct union member here. We must use
  * mechanical heuristics.
  */
-std::optional<TypeId> extractMatchingTableType(const UnionType* expectedUnion, TypeId exprType, NotNull<BuiltinTypes> builtinTypes)
+std::optional<TypeId> extractMatchingTableType_DEPRECATED(const UnionType* expectedUnion, TypeId exprType, NotNull<BuiltinTypes> builtinTypes)
 {
-    LUAU_ASSERT(FFlag::LuauBidirectionalInferenceBetterUnionHandling);
     const TableType* exprTable = get<TableType>(follow(exprType));
     if (!exprTable)
         return std::nullopt;
@@ -748,11 +683,109 @@ std::optional<TypeId> extractMatchingTableType(const UnionType* expectedUnion, T
     return std::nullopt;
 }
 
+std::optional<TypeId> extractMatchingTableType(
+    const UnionType* expectedUnion,
+    TypeId exprType,
+    NotNull<BuiltinTypes> builtinTypes,
+    NotNull<TypeArena> arena
+)
+{
+    const TableType* exprTable = get<TableType>(follow(exprType));
+    if (!exprTable)
+        return std::nullopt;
+
+    // Try to filter out tables based on property names, for example
+    // if we are considering the type ...
+    //
+    //  { foo: number, bar: string } | { foo: number, baz: boolean }
+    //
+    // ... and the table in question looks like ...
+    //
+    //  { baz = true }
+    //
+    // ... the user probably intends the second definition.
+    TypeIds potentialTables;
+
+    for (TypeId ty : expectedUnion)
+    {
+        // NOTE: This probably should just be replaced with normalization.
+        if (auto itv = get<IntersectionType>(ty))
+        {
+            TypeIds parts;
+            parts.insert(begin(itv), end(itv));
+            ty = simplifyIntersection(builtinTypes, arena, std::move(parts)).result;
+        }
+
+        if (auto tt = get<TableType>(ty))
+        {
+            bool isDisjoint = false;
+            // NOTE: We iterate over the expected properties for structural subtyping reasons,
+            // consider:
+            //
+            //  local t: { foo: number? } = {
+            //      foo = 42,
+            //      -- 10,000 properties not shown.
+            //  }
+            //
+            // Those 10k properties do not matter here.
+            for (const auto& [name, expectedProp] : tt->props)
+            {
+                // If the property from the expected type is not in the
+                // expression, skip it.
+                auto propInTableExpr = exprTable->props.find(name);
+                if (propInTableExpr == exprTable->props.end())
+                    continue;
+
+                // Also, if the expected type does not have a read component, skip this.
+                if (!expectedProp.readTy)
+                    continue;
+
+                const auto& [_, exprProp] = *propInTableExpr;
+
+                // If the expression property doesn't have a read type, then
+                // we cannot reasonably check this against the read type of
+                // the expected property.
+                if (!exprProp.readTy)
+                {
+                    // Also assert here: we should never encounter an inferred
+                    // write-only type from an expression.
+                    LUAU_ASSERT(!"Unexpected write-only property inside table literal.");
+                    continue;
+                }
+
+                const TypeId expectedPropType = follow(*expectedProp.readTy);
+                const TypeId exprPropType = follow(*exprProp.readTy);
+
+                if (relate(expectedPropType, exprPropType) == Relation::Disjoint)
+                {
+                    isDisjoint = true;
+                    break;
+                }
+
+                auto ft = get<FreeType>(exprPropType);
+                if (ft && relate(ft->lowerBound, expectedPropType) == Relation::Disjoint)
+                {
+                    isDisjoint = true;
+                    break;
+                }
+            }
+
+            if (!isDisjoint)
+                potentialTables.insert(ty);
+        }
+    }
+
+    if (potentialTables.size() == 1)
+        return {*potentialTables.begin()};
+
+    return std::nullopt;
+}
+
 bool isRecord(const AstExprTable::Item& item)
 {
-    if (item.kind == AstExprTable::Item::Record)
+    if (item.kind == AstExprTable::Item::Kind::Record)
         return true;
-    else if (item.kind == AstExprTable::Item::General && item.key->is<AstExprConstantString>())
+    else if (item.kind == AstExprTable::Item::Kind::General && item.key->is<AstExprConstantString>())
         return true;
     else
         return false;
@@ -944,42 +977,6 @@ TypeId addUnion(NotNull<TypeArena> arena, NotNull<BuiltinTypes> builtinTypes, st
     return ub.build();
 }
 
-ContainsAnyGeneric::ContainsAnyGeneric()
-    : TypeOnceVisitor("ContainsAnyGeneric", /* skipBoundTypes */ true)
-{
-}
-
-bool ContainsAnyGeneric::visit(TypeId ty, const ExternType&)
-{
-    return false;
-}
-
-bool ContainsAnyGeneric::visit(TypeId ty)
-{
-    found = found || is<GenericType>(ty);
-    return !found;
-}
-
-bool ContainsAnyGeneric::visit(TypePackId ty)
-{
-    found = found || is<GenericTypePack>(follow(ty));
-    return !found;
-}
-
-bool ContainsAnyGeneric::hasAnyGeneric(TypeId ty)
-{
-    ContainsAnyGeneric cg;
-    cg.traverse(ty);
-    return cg.found;
-}
-
-bool ContainsAnyGeneric::hasAnyGeneric(TypePackId tp)
-{
-    ContainsAnyGeneric cg;
-    cg.traverse(tp);
-    return cg.found;
-}
-
 struct ContainsGenerics : public IterativeTypeVisitor
 {
     NotNull<DenseHashSet<const void*>> generics;
@@ -1058,7 +1055,7 @@ std::optional<TypePackId> getApproximateReturnTypeForFunctionCall(TypeId ty, Den
 
 std::optional<TypePackId> getApproximateReturnTypeForFunctionCall(TypeId ty)
 {
-    DenseHashSet<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
     return getApproximateReturnTypeForFunctionCall(ty, seen);
 }
 
@@ -1087,6 +1084,16 @@ OccursCheckResult occursCheck(TypePackId needle, TypePackId haystack)
     }
 
     return OccursCheckResult::Pass;
+}
+
+std::optional<Name> propInInheritanceChain(const ExternType* cls, const std::string& prop)
+{
+    for (; cls; cls = get<ExternType>(follow(cls->parent)))
+    {
+        if (cls->props.count(prop) != 0)
+            return cls->name;
+    }
+    return std::nullopt;
 }
 
 

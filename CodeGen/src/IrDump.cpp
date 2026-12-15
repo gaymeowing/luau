@@ -8,8 +8,9 @@
 #include "lstate.h"
 
 #include <stdarg.h>
+#include <stdio.h>
 
-LUAU_FASTFLAG(LuauCodegenVmExitSync)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -53,7 +54,7 @@ static bool isPrintableStringConstant(const char* str, size_t len)
     return true;
 }
 
-static const char* getTagName(uint8_t tag)
+const char* getTagName(uint8_t tag)
 {
     switch (tag)
     {
@@ -89,8 +90,6 @@ static const char* getTagName(uint8_t tag)
         return "tclass";
     case LUA_TOBJECT:
         return "tobject";
-    case LUA_TINTEGER:
-        return "tinteger";
     default:
         CODEGEN_ASSERT(!"Unknown type tag");
         LUAU_UNREACHABLE();
@@ -111,8 +110,6 @@ const char* getCmdName(IrCmd cmd)
         return "LOAD_DOUBLE";
     case IrCmd::LOAD_INT:
         return "LOAD_INT";
-    case IrCmd::LOAD_INT64:
-        return "LOAD_INT64";
     case IrCmd::LOAD_FLOAT:
         return "LOAD_FLOAT";
     case IrCmd::LOAD_TVALUE:
@@ -137,8 +134,6 @@ const char* getCmdName(IrCmd cmd)
         return "STORE_DOUBLE";
     case IrCmd::STORE_INT:
         return "STORE_INT";
-    case IrCmd::STORE_INT64:
-        return "STORE_INT64";
     case IrCmd::STORE_VECTOR:
         return "STORE_VECTOR";
     case IrCmd::STORE_TVALUE:
@@ -287,6 +282,8 @@ const char* getCmdName(IrCmd cmd)
         return "JUMP_EQ_TAG";
     case IrCmd::JUMP_CMP_INT:
         return "JUMP_CMP_INT";
+    case IrCmd::JUMP_CMP_INT64:
+        return "JUMP_CMP_INT64";
     case IrCmd::JUMP_EQ_POINTER:
         return "JUMP_EQ_POINTER";
     case IrCmd::JUMP_CMP_NUM:
@@ -313,6 +310,8 @@ const char* getCmdName(IrCmd cmd)
         return "TRY_CALL_FASTGETTM";
     case IrCmd::NEW_USERDATA:
         return "NEW_USERDATA";
+    case IrCmd::NEW_VECTOR:
+        return "NEW_VECTOR";
     case IrCmd::INT64_TO_NUM:
         return "INT64_TO_NUM";
     case IrCmd::INT_TO_NUM:
@@ -335,6 +334,8 @@ const char* getCmdName(IrCmd cmd)
         return "FLOAT_TO_VEC";
     case IrCmd::TAG_VECTOR:
         return "TAG_VECTOR";
+    case IrCmd::UNTAG_VECTOR:
+        return "UNTAG_VECTOR";
     case IrCmd::TRUNCATE_UINT:
         return "TRUNCATE_UINT";
     case IrCmd::ADJUST_STACK_TO_REG:
@@ -347,10 +348,16 @@ const char* getCmdName(IrCmd cmd)
         return "INVOKE_FASTCALL";
     case IrCmd::CHECK_FASTCALL_RES:
         return "CHECK_FASTCALL_RES";
+    case IrCmd::INVOKE_FASTPCALL:
+        return "INVOKE_FASTPCALL";
+    case IrCmd::INVOKE_NAMECALL:
+        return "INVOKE_NAMECALL";
     case IrCmd::DO_ARITH:
         return "DO_ARITH";
     case IrCmd::DO_LEN:
         return "DO_LEN";
+    case IrCmd::CONSTRUCT:
+        return "CONSTRUCT";
     case IrCmd::GET_TABLE:
         return "GET_TABLE";
     case IrCmd::SET_TABLE:
@@ -373,6 +380,8 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_NO_METATABLE";
     case IrCmd::CHECK_SAFE_ENV:
         return "CHECK_SAFE_ENV";
+    case IrCmd::CHECK_YIELDABLE:
+        return "CHECK_YIELDABLE";
     case IrCmd::CHECK_ARRAY_SIZE:
         return "CHECK_ARRAY_SIZE";
     case IrCmd::CHECK_SLOT_MATCH:
@@ -395,6 +404,8 @@ const char* getCmdName(IrCmd cmd)
         return "INTERRUPT";
     case IrCmd::CHECK_GC:
         return "CHECK_GC";
+    case IrCmd::UPDATE_COUNTERS:
+        return "UPDATE_COUNTERS";
     case IrCmd::BARRIER_OBJ:
         return "BARRIER_OBJ";
     case IrCmd::BARRIER_TABLE_BACK:
@@ -497,6 +508,18 @@ const char* getCmdName(IrCmd cmd)
         return "BYTESWAP_UINT";
     case IrCmd::INVOKE_LIBM:
         return "INVOKE_LIBM";
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
+        return "CALL_ATOMIC_NOGC_NUM";
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
+        return "CALL_ATOMIC_NOGC_INT";
+    case IrCmd::CALL_ATOMIC_GC:
+        return "CALL_ATOMIC_GC";
+    case IrCmd::CALL_ATOMIC_GC_GATED:
+        return "CALL_ATOMIC_GC_GATED";
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+        return "CALL_ATOMIC_NOGC_VEC";
+    case IrCmd::CALL_ATOMIC_NOGC_BOXED:
+        return "CALL_ATOMIC_NOGC_BOXED";
     case IrCmd::GET_TYPE:
         return "GET_TYPE";
     case IrCmd::GET_TYPEOF:
@@ -531,8 +554,28 @@ const char* getCmdName(IrCmd cmd)
         return "BUFFER_READI64";
     case IrCmd::BUFFER_WRITEI64:
         return "BUFFER_WRITEI64";
+    case IrCmd::BUFFER_READVECTOR:
+        return "BUFFER_READVECTOR";
+    case IrCmd::BUFFER_WRITEVECTOR:
+        return "BUFFER_WRITEVECTOR";
+    case IrCmd::BUFFER_READF32X4:
+        return "BUFFER_READF32X4";
+    case IrCmd::BUFFER_WRITEF32X4:
+        return "BUFFER_WRITEF32X4";
     case IrCmd::JUMP_CMP_PROTOID:
         return "JUMP_CMP_PROTOID";
+    case IrCmd::FALLBACK_NEWCLASS:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        return "FALLBACK_NEWCLASS";
+    case IrCmd::FALLBACK_NEWCLASSMEMBER:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        return "FALLBACK_NEWCLASSMEMBER";
+    case IrCmd::FALLBACK_GETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        return "FALLBACK_GETPRIVATEFIELD";
+    case IrCmd::FALLBACK_SETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        return "FALLBACK_SETPRIVATEFIELD";
     }
 
     LUAU_UNREACHABLE();
@@ -557,6 +600,94 @@ const char* getBlockKindName(IrBlockKind kind)
     }
 
     LUAU_UNREACHABLE();
+}
+
+const char* getValueKindName(IrValueKind kind)
+{
+    switch (kind)
+    {
+    case IrValueKind::Unknown:
+        return "unknown";
+    case IrValueKind::None:
+        return "none";
+    case IrValueKind::Tag:
+        return "tag";
+    case IrValueKind::Int:
+        return "int";
+    case IrValueKind::Int64:
+        return "int64";
+    case IrValueKind::Pointer:
+        return "pointer";
+    case IrValueKind::Float:
+        return "float";
+    case IrValueKind::Double:
+        return "double";
+    case IrValueKind::Tvalue:
+        return "tvalue";
+    case IrValueKind::Count:
+        CODEGEN_ASSERT(!"invalid value kind");
+    }
+
+    LUAU_UNREACHABLE();
+}
+
+const char* getConversionCmdSuffix(IrCmd conversionCmd)
+{
+    return conversionCmd == IrCmd::INT_TO_NUM ? " as int" : conversionCmd == IrCmd::UINT_TO_NUM ? " as uint" : "";
+}
+
+uint8_t parseTagName(std::string_view name)
+{
+    if (name == "tnil")
+        return LUA_TNIL;
+
+    if (name == "tboolean")
+        return LUA_TBOOLEAN;
+
+    if (name == "tlightuserdata")
+        return LUA_TLIGHTUSERDATA;
+
+    if (name == "tnumber")
+        return LUA_TNUMBER;
+
+    if (name == "tvector")
+        return LUA_TVECTOR;
+
+    if (name == "tstring")
+        return LUA_TSTRING;
+
+    if (name == "ttable")
+        return LUA_TTABLE;
+
+    if (name == "tfunction")
+        return LUA_TFUNCTION;
+
+    if (name == "tuserdata")
+        return LUA_TUSERDATA;
+
+    if (name == "tthread")
+        return LUA_TTHREAD;
+
+    if (name == "tbuffer")
+        return LUA_TBUFFER;
+
+    if (name == "tproto")
+        return LUA_TPROTO;
+
+    if (name == "tupval")
+        return LUA_TUPVAL;
+
+    if (name == "tdeadkey")
+        return LUA_TDEADKEY;
+
+    if (name == "tclass")
+        return LUA_TCLASS;
+
+    if (name == "tobject")
+        return LUA_TOBJECT;
+
+    CODEGEN_ASSERT(!"Unknown type tag");
+    return 0xff;
 }
 
 void toString(IrToStringContext& ctx, const IrInst& inst, uint32_t index)
@@ -587,28 +718,24 @@ static void appendVmConstant(std::string& result, Proto* proto, int index)
 {
     TValue constant = proto->k[index];
 
-    if (constant.tt == LUA_TNIL)
+    if (ttype(&constant) == LUA_TNIL)
     {
         append(result, "nil");
     }
-    else if (constant.tt == LUA_TBOOLEAN)
+    else if (ttype(&constant) == LUA_TBOOLEAN)
     {
-        append(result, constant.value.b != 0 ? "true" : "false");
+        append(result, bvalue(&constant) != 0 ? "true" : "false");
     }
-    else if (constant.tt == LUA_TNUMBER)
+    else if (ttype(&constant) == LUA_TNUMBER)
     {
-        if (constant.value.n != constant.value.n)
+        if (nvalue(&constant) != nvalue(&constant))
             append(result, "nan");
         else
-            append(result, "%.17g", constant.value.n);
+            append(result, "%.17g", nvalue(&constant));
     }
-    else if (constant.tt == LUA_TINTEGER)
+    else if (ttype(&constant) == LUA_TSTRING)
     {
-        append(result, "%lldi", (long long)constant.value.l);
-    }
-    else if (constant.tt == LUA_TSTRING)
-    {
-        TString* str = gco2ts(constant.value.gc);
+        TString* str = tsvalue(&constant);
         const char* data = getstr(str);
 
         if (isPrintableStringConstant(data, str->len))
@@ -619,9 +746,9 @@ static void appendVmConstant(std::string& result, Proto* proto, int index)
                 append(result, "'%.*s'...", int(kMaxStringConstantPrintLength), data);
         }
     }
-    else if (constant.tt == LUA_TVECTOR)
+    else if (ttype(&constant) == LUA_TVECTOR)
     {
-        const float* v = constant.value.v;
+        const LUA_VECTOR_TYPE* v = vvalue(&constant);
 
 #if LUA_VECTOR_SIZE == 4
         if (v[3] != 0)
@@ -758,8 +885,6 @@ const char* getBytecodeTypeName(uint8_t type, const char* const* userdataTypes)
         return "boolean";
     case LBC_TYPE_NUMBER:
         return "number";
-    case LBC_TYPE_INTEGER:
-        return "integer";
     case LBC_TYPE_STRING:
         return "string";
     case LBC_TYPE_TABLE:
@@ -774,6 +899,10 @@ const char* getBytecodeTypeName(uint8_t type, const char* const* userdataTypes)
         return "vector";
     case LBC_TYPE_BUFFER:
         return "buffer";
+    case LBC_TYPE_CLASS:
+        return "class";
+    case LBC_TYPE_OBJECT:
+        return "object";
     case LBC_TYPE_ANY:
         return "any";
     }
@@ -911,42 +1040,77 @@ void toStringDetailed(IrToStringContext& ctx, const IrBlock& block, uint32_t blo
         ctx.result.append("\n");
     }
 
-    if (FFlag::LuauCodegenVmExitSync)
+    if (const VmExitSyncInfo* sync = ctx.vmExitInfo.find(instIdx))
     {
-        if (const VmExitSyncInfo* sync = ctx.vmExitInfo.find(instIdx))
+        if (!sync->regStores.empty())
         {
-            if (!sync->regStores.empty())
+            append(ctx.result, "   ; exit sync: ");
+
+            bool comma = false;
+
+            for (auto& el : sync->regStores)
             {
-                append(ctx.result, "   ; exit sync: ");
+                if (comma)
+                    append(ctx.result, ", ");
+                comma = true;
 
-                bool comma = false;
-
-                for (auto& el : sync->regStores)
-                {
-                    if (comma)
-                        append(ctx.result, ", ");
-                    comma = true;
-
-                    append(ctx.result, "R%d", el.reg);
-                }
-
-                comma = false;
-
-                append(ctx.result, ", {");
-
-                for (auto argOp : sync->argOps)
-                {
-                    if (comma)
-                        append(ctx.result, ", ");
-                    comma = true;
-
-                    toString(ctx, argOp);
-                }
-
-                append(ctx.result, "}");
-                append(ctx.result, "\n");
+                append(ctx.result, "R%d", el.reg);
             }
+
+            comma = false;
+
+            append(ctx.result, ", {");
+
+            for (auto argOp : sync->argOps)
+            {
+                if (comma)
+                    append(ctx.result, ", ");
+                comma = true;
+
+                toString(ctx, argOp);
+            }
+
+            append(ctx.result, "}");
+            append(ctx.result, "\n");
         }
+    }
+
+    if (inst.cmd == IrCmd::UPDATE_COUNTERS)
+    {
+        const IrCounterSet& counterSet = ctx.counterSets[ctx.constants[OP_A(inst).index].valueUint];
+
+        append(ctx.result, "   ; counters: ");
+
+        bool comma = false;
+
+        for (const IrEntryCounter& counter : counterSet.counters)
+        {
+            if (comma)
+                append(ctx.result, ", ");
+            comma = true;
+
+            toString(ctx, counter.operand);
+
+            switch (counter.kind)
+            {
+            case CodeGenCounter::VmRegTagMismatch:
+                append(ctx.result, " tag");
+                break;
+            case CodeGenCounter::VmRegUserdataTag:
+                append(ctx.result, " userdata");
+                break;
+            default:
+                CODEGEN_ASSERT(!"unknown counter kind");
+                break;
+            }
+
+            append(ctx.result, " at pcpos %u", counter.pcpos);
+
+            if (counter.expectedTag != kUnknownTag)
+                append(ctx.result, " (%s expected)", getTagName(counter.expectedTag));
+        }
+
+        append(ctx.result, "\n");
     }
 }
 
@@ -1041,7 +1205,7 @@ void toStringDetailed(
 std::string toString(IrFunction& function, IncludeUseInfo includeUseInfo)
 {
     std::string result;
-    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.proto};
+    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.counterSets, function.proto};
 
     for (size_t i = 0; i < function.blocks.size(); i++)
     {
@@ -1158,7 +1322,7 @@ static void appendBlocks(IrToStringContext& ctx, const IrFunction& function, boo
 std::string toDot(const IrFunction& function, bool includeInst)
 {
     std::string result;
-    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.proto};
+    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.counterSets, function.proto};
 
     append(ctx.result, "digraph CFG {\n");
     append(ctx.result, "node[shape=record]\n");
@@ -1200,7 +1364,7 @@ std::string toDot(const IrFunction& function, bool includeInst)
 std::string toDotCfg(const IrFunction& function)
 {
     std::string result;
-    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.proto};
+    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.counterSets, function.proto};
 
     append(ctx.result, "digraph CFG {\n");
     append(ctx.result, "node[shape=record]\n");
@@ -1223,7 +1387,7 @@ std::string toDotCfg(const IrFunction& function)
 std::string toDotDjGraph(const IrFunction& function)
 {
     std::string result;
-    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.proto};
+    IrToStringContext ctx{result, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.counterSets, function.proto};
 
     append(ctx.result, "digraph CFG {\n");
 

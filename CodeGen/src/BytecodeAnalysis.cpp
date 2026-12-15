@@ -11,8 +11,7 @@
 #include <algorithm>
 #include <array>
 
-LUAU_FASTFLAG(LuauCodegenSetBlockEntryState3)
-LUAU_FASTFLAGVARIABLE(LuauCodegenRegTag2)
+LUAU_FASTFLAGVARIABLE(LuauCodegenFastcallAnalysisLimit)
 
 namespace Luau
 {
@@ -112,8 +111,7 @@ void loadBytecodeTypeInfo(IrFunction& function)
     }
 
     // Preserve original information
-    if (FFlag::LuauCodegenSetBlockEntryState3)
-        function.bcOriginalTypeInfo = function.bcTypeInfo;
+    function.bcOriginalTypeInfo = function.bcTypeInfo;
 
     CODEGEN_ASSERT(offset == size_t(proto->sizetypeinfo));
 }
@@ -213,7 +211,7 @@ static uint8_t getBytecodeConstantTag(Proto* proto, unsigned ki)
 {
     TValue protok = proto->k[ki];
 
-    switch (protok.tt)
+    switch (ttype(&protok))
     {
     case LUA_TNIL:
         return LBC_TYPE_NIL;
@@ -223,8 +221,6 @@ static uint8_t getBytecodeConstantTag(Proto* proto, unsigned ki)
         return LBC_TYPE_USERDATA;
     case LUA_TNUMBER:
         return LBC_TYPE_NUMBER;
-    case LUA_TINTEGER:
-        return LBC_TYPE_INTEGER;
     case LUA_TVECTOR:
         return LBC_TYPE_VECTOR;
     case LUA_TSTRING:
@@ -511,18 +507,30 @@ static void applyBuiltinCall(LuauBuiltinFunction bfid, BytecodeTypes& types)
         types.b = LBC_TYPE_NUMBER;
         types.c = LBC_TYPE_NUMBER;
         break;
-    case LBF_BUFFER_READINTEGER:
-        types.result = LBC_TYPE_INTEGER;
+    case LBF_BUFFER_READVECTORF32X2:
+    case LBF_BUFFER_READVECTORF32X3:
+    case LBF_BUFFER_READVECTORF32X4:
+        types.result = LBC_TYPE_VECTOR;
         types.a = LBC_TYPE_BUFFER;
         types.b = LBC_TYPE_NUMBER;
         break;
-    case LBF_BUFFER_WRITEINTEGER:
+    case LBF_BUFFER_WRITEVECTORF32X2:
+    case LBF_BUFFER_WRITEVECTORF32X3:
+    case LBF_BUFFER_WRITEVECTORF32X4:
         types.result = LBC_TYPE_NIL;
         types.a = LBC_TYPE_BUFFER;
         types.b = LBC_TYPE_NUMBER;
-        types.c = LBC_TYPE_INTEGER;
+        types.c = LBC_TYPE_VECTOR;
         break;
     case LBF_TABLE_INSERT:
+        types.result = LBC_TYPE_NIL;
+        types.a = LBC_TYPE_TABLE;
+        break;
+    case LBF_TABLE_CREATE:
+        types.result = LBC_TYPE_TABLE;
+        types.a = LBC_TYPE_NUMBER;
+        break;
+    case LBF_TABLE_CLEAR:
         types.result = LBC_TYPE_NIL;
         types.a = LBC_TYPE_TABLE;
         break;
@@ -592,77 +600,6 @@ static void applyBuiltinCall(LuauBuiltinFunction bfid, BytecodeTypes& types)
     case LBF_MATH_ISFINITE:
         types.result = LBC_TYPE_BOOLEAN;
         types.a = LBC_TYPE_NUMBER;
-        break;
-    case LBF_INTEGER_NEG:
-    case LBF_INTEGER_BSWAP:
-    case LBF_INTEGER_BNOT:
-    case LBF_INTEGER_COUNTLZ:
-    case LBF_INTEGER_COUNTRZ:
-        types.result = LBC_TYPE_INTEGER;
-        types.a = LBC_TYPE_INTEGER;
-        break;
-
-    case LBF_INTEGER_MIN:
-    case LBF_INTEGER_MAX:
-    case LBF_INTEGER_BAND:
-    case LBF_INTEGER_BOR:
-    case LBF_INTEGER_BXOR:
-        types.a = LBC_TYPE_INTEGER;
-        types.b = LBC_TYPE_INTEGER;
-        types.c = LBC_TYPE_INTEGER; // We can mark optional arguments
-        types.result = LBC_TYPE_INTEGER;
-        break;
-
-    case LBF_INTEGER_ADD:
-    case LBF_INTEGER_SUB:
-    case LBF_INTEGER_MUL:
-    case LBF_INTEGER_DIV:
-    case LBF_INTEGER_IDIV:
-    case LBF_INTEGER_REM:
-    case LBF_INTEGER_UDIV:
-    case LBF_INTEGER_UREM:
-    case LBF_INTEGER_MOD:
-    case LBF_INTEGER_LSHIFT:
-    case LBF_INTEGER_LROTATE:
-    case LBF_INTEGER_RROTATE:
-    case LBF_INTEGER_RSHIFT:
-    case LBF_INTEGER_ARSHIFT:
-        types.a = LBC_TYPE_INTEGER;
-        types.b = LBC_TYPE_INTEGER;
-        types.result = LBC_TYPE_INTEGER;
-        break;
-    case LBF_INTEGER_CLAMP:
-    case LBF_INTEGER_EXTRACT:
-        types.a = LBC_TYPE_INTEGER;
-        types.b = LBC_TYPE_INTEGER;
-        types.c = LBC_TYPE_INTEGER;
-        types.result = LBC_TYPE_INTEGER;
-        break;
-    case LBF_INTEGER_BTEST:
-        types.a = LBC_TYPE_INTEGER;
-        types.b = LBC_TYPE_INTEGER;
-        types.c = LBC_TYPE_INTEGER; // We can mark optional arguments
-        types.result = LBC_TYPE_BOOLEAN;
-        break;
-    case LBF_INTEGER_LT:
-    case LBF_INTEGER_LE:
-    case LBF_INTEGER_GT:
-    case LBF_INTEGER_GE:
-    case LBF_INTEGER_ULT:
-    case LBF_INTEGER_ULE:
-    case LBF_INTEGER_UGT:
-    case LBF_INTEGER_UGE:
-        types.a = LBC_TYPE_INTEGER;
-        types.b = LBC_TYPE_INTEGER;
-        types.result = LBC_TYPE_BOOLEAN;
-        break;
-    case LBF_INTEGER_TONUMBER:
-        types.a = LBC_TYPE_INTEGER;
-        types.result = LBC_TYPE_NUMBER;
-        break;
-    case LBF_INTEGER_CREATE:
-        types.a = LBC_TYPE_NUMBER;
-        types.result = LBC_TYPE_INTEGER;
         break;
     }
 }
@@ -761,9 +698,6 @@ void buildBytecodeBlocks(IrFunction& function, const std::vector<uint8_t>& jumpT
 
 uint8_t getRegTag(std::array<uint8_t, 256>& regTags, BytecodeTypeInfo& bcTypeInfo, uint8_t reg, int pc)
 {
-    if (!FFlag::LuauCodegenRegTag2)
-        return regTags[reg];
-
     // Prefer the declared type from static analysis
     // otherwise fall back to the computed type from a previous instruction
     auto typeInfo = findRegType(bcTypeInfo, reg, pc);
@@ -818,18 +752,6 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
         {
             const Instruction* pc = &proto->code[i];
             LuauOpcode op = LuauOpcode(LUAU_INSN_OP(*pc));
-
-            // Assign known register types from local type information
-            if (!FFlag::LuauCodegenRegTag2)
-            {
-                // TODO: this is an expensive walk for each instruction
-                // TODO: it's best to lookup when register is actually used in the instruction
-                for (BytecodeRegTypeInfo& el : bcTypeInfo.regTypes)
-                {
-                    if (el.type != LBC_TYPE_ANY && i >= el.startpc && i < el.endpc)
-                        regTags[el.reg] = el.type;
-                }
-            }
 
             BytecodeTypes& bcType = function.bcTypes[i];
 
@@ -929,7 +851,7 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
 
                 regTags[ra] = LBC_TYPE_ANY;
 
-                TString* str = gco2ts(function.proto->k[kc].value.gc);
+                TString* str = tsvalue(&function.proto->k[kc]);
                 const char* field = getstr(str);
 
                 if (bcType.a == LBC_TYPE_VECTOR)
@@ -1253,11 +1175,31 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
                 CODEGEN_ASSERT(LUAU_INSN_OP(call) == LOP_CALL);
                 int ra = LUAU_INSN_A(call);
 
-                applyBuiltinCall(LuauBuiltinFunction(bfid), bcType);
+                if (FFlag::LuauCodegenFastcallAnalysisLimit)
+                {
+                    int nparams = LUAU_INSN_B(call) - 1;
 
-                regTags[ra + 1] = bcType.a;
-                regTags[ra + 2] = bcType.b;
-                regTags[ra + 3] = bcType.c;
+                    applyBuiltinCall(LuauBuiltinFunction(bfid), bcType);
+
+                    // Argument registers are not annotated for variadic number of arguments
+                    if (nparams >= 1)
+                        regTags[ra + 1] = bcType.a;
+
+                    if (nparams >= 2)
+                        regTags[ra + 2] = bcType.b;
+
+                    if (nparams >= 3)
+                        regTags[ra + 3] = bcType.c;
+                }
+                else
+                {
+                    applyBuiltinCall(LuauBuiltinFunction(bfid), bcType);
+
+                    regTags[ra + 1] = bcType.a;
+                    regTags[ra + 2] = bcType.b;
+                    regTags[ra + 3] = bcType.c;
+                }
+
                 regTags[ra] = bcType.result;
 
                 refineRegType(bcTypeInfo, ra, i, bcType.result);
@@ -1387,7 +1329,7 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
 
                 bcType.result = LBC_TYPE_FUNCTION;
 
-                TString* str = gco2ts(function.proto->k[kc].value.gc);
+                TString* str = tsvalue(&function.proto->k[kc]);
                 const char* field = getstr(str);
 
                 if (bcType.a == LBC_TYPE_VECTOR && hostHooks.vectorNamecallBytecodeType)
@@ -1522,7 +1464,25 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
             case LOP_PREPVARARGS:
             case LOP_GETVARARGS:
             case LOP_FORGPREP:
+            case LOP_NEWCLASS:
             case LOP_NEWCLASSMEMBER:
+            case LOP_FASTPCALL:
+            case LOP_GETPRIVATEFIELD:
+            case LOP_SETPRIVATEFIELD:
+                break;
+            case LOP_CONSTRUCT:
+            {
+                int ra = LUAU_INSN_A(*pc);
+
+                regTags[ra] = LBC_TYPE_OBJECT;
+                bcType.result = regTags[ra];
+
+                refineRegType(bcTypeInfo, ra, i, bcType.result);
+                break;
+            }
+            case LOP_FINCONSTRUCT:
+                break;
+            case LOP_CMPPROTO:
                 break;
             default:
                 CODEGEN_ASSERT(!"Unknown instruction");

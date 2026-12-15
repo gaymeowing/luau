@@ -6,8 +6,6 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauExplicitTypeInstantiationSupport)
-LUAU_FASTFLAG(LuauVisitCallTypeArgsInDfg)
 
 TEST_SUITE_BEGIN("TypeInferExplicitTypeInstantiations");
 
@@ -20,8 +18,6 @@ TEST_CASE_FIXTURE(Fixture, "as_expression_correct")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>(): T
@@ -39,8 +35,6 @@ TEST_CASE_FIXTURE(Fixture, "as_expression_incorrect")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>(): T
@@ -70,8 +64,6 @@ TEST_CASE_FIXTURE(Fixture, "as_stmt_correct")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>(a: T, b: T)
@@ -89,8 +81,6 @@ TEST_CASE_FIXTURE(Fixture, "as_stmt_incorrect")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>(a: T, b: T)
@@ -103,17 +93,7 @@ TEST_CASE_FIXTURE(Fixture, "as_stmt_incorrect")
         if (!FFlag::DebugLuauForceOldSolver)
         {
             LUAU_REQUIRE_ERROR_COUNT(1, result);
-
-            // clang-format off
-            std::string expected =
-                "Expected this to be 'boolean | number', but got 'string';\n"
-                "this is because\n"
-                "\t * the 1st component of the union is `number`, and `string` is not a subtype of `number`\n"
-                "\t * the 2nd component of the union is `boolean`, and `string` is not a subtype of `boolean`"
-            ;
-            // clang-format on
-
-            CHECK_LONG_STRINGS_EQ(expected, toString(result.errors.at(0)));
+            CHECK_EQ("Expected this to be 'boolean | number', but got 'string'", toString(result.errors.at(0)));
         }
         else
         {
@@ -129,8 +109,6 @@ TEST_CASE_FIXTURE(Fixture, "multiple_calls")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>(): T
@@ -149,8 +127,6 @@ TEST_CASE_FIXTURE(Fixture, "anonymous_type_inferred")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T, U>(): { a: T, b: U }
@@ -170,8 +146,6 @@ TEST_CASE_FIXTURE(Fixture, "anonymous_type_inferred")
 
 TEST_CASE_FIXTURE(Fixture, "type_packs")
 {
-    ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
     // FIXME: This triggers a GenericTypePackCountMismatch error, and it's not obvious if the
     // code for explicit types is broken, or if subtyping is broken.
     ScopedFastFlag oldSolver{FFlag::DebugLuauForceOldSolver, true};
@@ -188,8 +162,6 @@ TEST_CASE_FIXTURE(Fixture, "type_packs")
 
 TEST_CASE_FIXTURE(Fixture, "type_packs_method")
 {
-    ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
     // FIXME: This triggers a GenericTypePackCountMismatch error, and it's not obvious if the
     // code for explicit types is broken, or if subtyping is broken.
     ScopedFastFlag oldSolver{FFlag::DebugLuauForceOldSolver, true};
@@ -208,8 +180,6 @@ TEST_CASE_FIXTURE(Fixture, "type_packs_method")
 
 TEST_CASE_FIXTURE(Fixture, "type_packs_incorrect")
 {
-    ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
     // FIXME: This triggers a GenericTypePackCountMismatch error, and it's not obvious if the
     // code for explicit types is broken, or if subtyping is broken.
     ScopedFastFlag oldSolver{FFlag::DebugLuauForceOldSolver, true};
@@ -226,8 +196,6 @@ TEST_CASE_FIXTURE(Fixture, "type_packs_incorrect")
 
 TEST_CASE_FIXTURE(Fixture, "type_packs_incorrect_method")
 {
-    ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
     // FIXME: This triggers a GenericTypePackCountMismatch error, and it's not obvious if the
     // code for explicit types is broken, or if subtyping is broken.
     ScopedFastFlag oldSolver{FFlag::DebugLuauForceOldSolver, true};
@@ -248,8 +216,6 @@ TEST_CASE_FIXTURE(Fixture, "dot_index_call")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local t = {
@@ -271,8 +237,6 @@ TEST_CASE_FIXTURE(Fixture, "method_index_call")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local t = {
@@ -295,8 +259,6 @@ TEST_CASE_FIXTURE(Fixture, "stored_as_variable")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>(): T
@@ -319,8 +281,6 @@ TEST_CASE_FIXTURE(Fixture, "not_a_function")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local oops = 3
@@ -338,8 +298,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "metatable_call")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local t = setmetatable({}, {
@@ -362,8 +320,6 @@ TEST_CASE_FIXTURE(Fixture, "method_call_incomplete")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local t = {
@@ -386,8 +342,6 @@ TEST_CASE_FIXTURE(Fixture, "too_many_provided")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T>() end
@@ -419,8 +373,6 @@ TEST_CASE_FIXTURE(Fixture, "too_many_provided_type_packs")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local function f<T...>(): (T...) end
@@ -452,8 +404,6 @@ TEST_CASE_FIXTURE(Fixture, "too_many_provided_method")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local t = {
@@ -488,8 +438,6 @@ TEST_CASE_FIXTURE(Fixture, "too_many_type_packs_provided_method")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local t = {
@@ -524,8 +472,6 @@ TEST_CASE_FIXTURE(Fixture, "function_intersections")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
         --!strict
         local f: (<T>(T) -> T) & (<T>(T?) -> T) = nil :: any
@@ -543,8 +489,6 @@ TEST_CASE_FIXTURE(Fixture, "incomplete_type_packs")
 {
     SUBCASE_BOTH_SOLVERS()
     {
-        ScopedFastFlag semantics{FFlag::LuauExplicitTypeInstantiationSupport, true};
-
         CheckResult result = check(R"(
             local f: <A, T...>() -> (A, T...) = nil :: any
             local correct: string, b: number, c: boolean = f<<string>>()
@@ -562,7 +506,6 @@ TEST_CASE_FIXTURE(Fixture, "replacing_generic_with_generic")
     // This really only does the right thing in the new solver.
     ScopedFastFlag sffs[] = {
         {FFlag::DebugLuauForceOldSolver, false},
-        {FFlag::LuauExplicitTypeInstantiationSupport, true},
     };
 
     CheckResult result = check(R"(
@@ -580,13 +523,30 @@ TEST_CASE_FIXTURE(Fixture, "replacing_generic_with_generic")
     CHECK_EQ("number", toString(requireType("quxx")));
 }
 
+TEST_CASE_FIXTURE(Fixture, "unknown_type_in_explicit_type_instantiation")
+{
+    CheckResult result = check(R"(
+        local function f<T>() end
+        f<<Typo>>()
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Unknown type 'Typo'", toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(Fixture, "unknown_type_pack_in_explicit_type_instantiation")
+{
+    CheckResult result = check(R"(
+        local function f<T...>() end
+        f<<(Typo)>>()
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK_EQ("Unknown type 'Typo'", toString(result.errors[0]));
+}
+
 TEST_CASE_FIXTURE(Fixture, "typeof_in_method_call_type_args_no_crash")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauExplicitTypeInstantiationSupport, true},
-        {FFlag::LuauVisitCallTypeArgsInDfg, true},
-    };
-
     CheckResult result = check(R"(
         local t = {}
         function t:f<T, U>() end
@@ -607,10 +567,6 @@ TEST_CASE_FIXTURE(Fixture, "typeof_in_method_call_type_args_no_crash")
 
 TEST_CASE_FIXTURE(Fixture, "typeof_local_in_type_pack_no_crash")
 {
-    ScopedFastFlag sffs[] = {
-        {FFlag::LuauExplicitTypeInstantiationSupport, true},
-        {FFlag::LuauVisitCallTypeArgsInDfg, true},
-    };
 
     CheckResult result = check(R"(
         local t = {}

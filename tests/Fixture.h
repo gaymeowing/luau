@@ -40,6 +40,16 @@ LUAU_FASTFLAG(DebugLuauForceOldSolver)
 
 #define DOES_NOT_PASS_OLD_SOLVER_GUARD() DOES_NOT_PASS_OLD_SOLVER_GUARD_IMPL(__LINE__)
 
+#define LUAU_CONCAT_IMPL(x, y) x##y
+#define LUAU_CONCAT(x, y) LUAU_CONCAT_IMPL(x, y)
+
+// If CALLGRIND is on, then disable the timeout (doctest treats a timeout of 0 as disabled).
+#ifdef CALLGRIND
+constexpr double LUAU_TIMEOUT = 0.0;
+#else
+constexpr double LUAU_TIMEOUT = 4.0;
+#endif
+
 
 
 namespace Luau
@@ -148,7 +158,9 @@ struct Fixture
     TypeId requireType(const ScopePtr& scope, const std::string& name);
 
     std::optional<TypeId> findTypeAtPosition(Position position);
+    std::optional<TypeId> findTypeAtPosition(const ModuleName& moduleName, Position position);
     TypeId requireTypeAtPosition(Position position);
+    TypeId requireTypeAtPosition(const ModuleName& moduleName, Position position);
     std::optional<TypeId> findExpectedTypeAtPosition(Position position);
 
     std::optional<TypeId> lookupType(const std::string& name);
@@ -195,6 +207,8 @@ struct Fixture
     void registerTestTypes();
 
     LoadDefinitionFileResult loadDefinition(const std::string& source, bool forAutocomplete = false);
+    LoadDefinitionFileResult tryLoadDefinition(const std::string& source, bool forAutocomplete = false);
+
     // TODO: test theory about dynamic dispatch
     NotNull<BuiltinTypes> getBuiltins();
     const BuiltinTypeFunctions& getBuiltinTypeFunctions();
@@ -260,16 +274,22 @@ std::optional<TypeId> linearSearchForBinding(Scope* scope, const char* name);
 void registerHiddenTypes(Frontend& frontend);
 void createSomeExternTypes(Frontend& frontend);
 
+enum class Relation;
+
+// Doctest stringification helpers.
+doctest::String toString(Relation rel);
+doctest::String toString(TableState state);
+
 template<typename E>
-const E* findError(const CheckResult& result)
+std::optional<TypeError> findError(const CheckResult& result)
 {
     for (const auto& e : result.errors)
     {
         if (auto p = get<E>(e))
-            return p;
+            return e;
     }
 
-    return nullptr;
+    return std::nullopt;
 }
 
 } // namespace Luau
@@ -414,4 +434,18 @@ const E* findError(const CheckResult& result)
             MESSAGE(aa); \
             MESSAGE(bb); \
         } \
+    } while (0)
+
+#define CHECK_ERROR_IS(err, ErrorClass) \
+    do \
+    { \
+        auto e = (err); \
+        CHECK_MESSAGE(get<ErrorClass>(e), "Expected " #ErrorClass " but got " << e); \
+    } while (0)
+
+#define REQUIRE_ERROR_IS(err, ErrorClass) \
+    do \
+    { \
+        auto e = (err); \
+        REQUIRE_MESSAGE(get<ErrorClass>(e), "Expected " #ErrorClass " but got " << e); \
     } while (0)

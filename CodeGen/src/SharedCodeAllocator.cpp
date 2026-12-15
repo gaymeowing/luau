@@ -8,7 +8,7 @@
 #include <string_view>
 #include <utility>
 
-LUAU_FASTFLAG(LuauCodegenFreeBlocks)
+LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
 
 namespace Luau
 {
@@ -44,37 +44,6 @@ struct NativeProtoBytecodeIdLess
 NativeModule::NativeModule(
     SharedCodeAllocator* allocator,
     const std::optional<ModuleId>& moduleId,
-    const uint8_t* moduleBaseAddress,
-    std::vector<NativeProtoExecDataPtr> nativeProtos
-) noexcept
-    : allocator{allocator}
-    , moduleId{moduleId}
-    , moduleBaseAddress_DEPRECATED{moduleBaseAddress}
-    , nativeProtos{std::move(nativeProtos)}
-{
-    CODEGEN_ASSERT(!FFlag::LuauCodegenFreeBlocks);
-    CODEGEN_ASSERT(allocator != nullptr);
-    CODEGEN_ASSERT(moduleBaseAddress_DEPRECATED != nullptr);
-
-    // Bind all of the NativeProtos to this module:
-    for (const NativeProtoExecDataPtr& nativeProto : this->nativeProtos)
-    {
-        NativeProtoExecDataHeader& header = getNativeProtoExecDataHeader(nativeProto.get());
-        header.nativeModule = this;
-        header.entryOffsetOrAddress = moduleBaseAddress_DEPRECATED + reinterpret_cast<uintptr_t>(header.entryOffsetOrAddress);
-    }
-
-    std::sort(this->nativeProtos.begin(), this->nativeProtos.end(), NativeProtoBytecodeIdLess{});
-
-    // We should not have two NativeProtos for the same bytecode id:
-    CODEGEN_ASSERT(
-        std::adjacent_find(this->nativeProtos.begin(), this->nativeProtos.end(), NativeProtoBytecodeIdEqual{}) == this->nativeProtos.end()
-    );
-}
-
-NativeModule::NativeModule(
-    SharedCodeAllocator* allocator,
-    const std::optional<ModuleId>& moduleId,
     CodeAllocationData codeAllocationData,
     std::vector<NativeProtoExecDataPtr> nativeProtos
 ) noexcept
@@ -83,7 +52,6 @@ NativeModule::NativeModule(
     , codeAllocationData{codeAllocationData}
     , nativeProtos{std::move(nativeProtos)}
 {
-    CODEGEN_ASSERT(FFlag::LuauCodegenFreeBlocks);
     CODEGEN_ASSERT(allocator != nullptr);
     CODEGEN_ASSERT(codeAllocationData.start != nullptr);
 
@@ -95,12 +63,16 @@ NativeModule::NativeModule(
         header.entryOffsetOrAddress = codeAllocationData.codeStart + reinterpret_cast<uintptr_t>(header.entryOffsetOrAddress);
     }
 
-    std::sort(this->nativeProtos.begin(), this->nativeProtos.end(), NativeProtoBytecodeIdLess{});
+    // Anonymous 'modules' can have function sets in compilation order (from multiple source files)
+    if (!FFlag::LuauCodegenRuntimeFeedback || moduleId)
+    {
+        std::sort(this->nativeProtos.begin(), this->nativeProtos.end(), NativeProtoBytecodeIdLess{});
 
-    // We should not have two NativeProtos for the same bytecode id:
-    CODEGEN_ASSERT(
-        std::adjacent_find(this->nativeProtos.begin(), this->nativeProtos.end(), NativeProtoBytecodeIdEqual{}) == this->nativeProtos.end()
-    );
+        // We should not have two NativeProtos for the same bytecode id:
+        CODEGEN_ASSERT(
+            std::adjacent_find(this->nativeProtos.begin(), this->nativeProtos.end(), NativeProtoBytecodeIdEqual{}) == this->nativeProtos.end()
+        );
+    }
 }
 
 NativeModule::~NativeModule() noexcept
@@ -143,13 +115,11 @@ size_t NativeModule::release() const noexcept
 
 [[nodiscard]] const uint8_t* NativeModule::getModuleBaseAddress() const noexcept
 {
-    return FFlag::LuauCodegenFreeBlocks ? codeAllocationData.codeStart : moduleBaseAddress_DEPRECATED;
+    return codeAllocationData.codeStart;
 }
 
 [[nodiscard]] CodeAllocationData NativeModule::getCodeAllocationData() const noexcept
 {
-    CODEGEN_ASSERT(FFlag::LuauCodegenFreeBlocks);
-
     return codeAllocationData;
 }
 
@@ -275,33 +245,15 @@ std::pair<NativeModuleRef, bool> SharedCodeAllocator::getOrInsertNativeModule(
     if (NativeModuleRef existingModule = tryGetNativeModuleWithLockHeld(moduleId))
         return {std::move(existingModule), false};
 
-    if (FFlag::LuauCodegenFreeBlocks)
-    {
-        CodeAllocationData result = codeAllocator->allocate(data, int(dataSize), code, int(codeSize));
+    CodeAllocationData result = codeAllocator->allocate(data, int(dataSize), code, int(codeSize));
 
-        if (!result.start)
-            return {};
+    if (!result.start)
+        return {};
 
-        std::unique_ptr<NativeModule>& nativeModule = identifiedModules[moduleId];
-        nativeModule = std::make_unique<NativeModule>(this, moduleId, result, std::move(nativeProtos));
+    std::unique_ptr<NativeModule>& nativeModule = identifiedModules[moduleId];
+    nativeModule = std::make_unique<NativeModule>(this, moduleId, result, std::move(nativeProtos));
 
-        return {NativeModuleRef{nativeModule.get()}, true};
-    }
-    else
-    {
-        uint8_t* nativeData = nullptr;
-        size_t sizeNativeData = 0;
-        uint8_t* codeStart = nullptr;
-        if (!codeAllocator->allocate_DEPRECATED(data, int(dataSize), code, int(codeSize), nativeData, sizeNativeData, codeStart))
-        {
-            return {};
-        }
-
-        std::unique_ptr<NativeModule>& nativeModule = identifiedModules[moduleId];
-        nativeModule = std::make_unique<NativeModule>(this, moduleId, codeStart, std::move(nativeProtos));
-
-        return {NativeModuleRef{nativeModule.get()}, true};
-    }
+    return {NativeModuleRef{nativeModule.get()}, true};
 }
 
 NativeModuleRef SharedCodeAllocator::insertAnonymousNativeModule(
@@ -314,33 +266,15 @@ NativeModuleRef SharedCodeAllocator::insertAnonymousNativeModule(
 {
     std::unique_lock lock{mutex};
 
-    if (FFlag::LuauCodegenFreeBlocks)
-    {
-        CodeAllocationData result = codeAllocator->allocate(data, int(dataSize), code, int(codeSize));
+    CodeAllocationData result = codeAllocator->allocate(data, int(dataSize), code, int(codeSize));
 
-        if (!result.start)
-            return {};
+    if (!result.start)
+        return {};
 
-        NativeModuleRef nativeModuleRef{new NativeModule{this, std::nullopt, result, std::move(nativeProtos)}};
-        ++anonymousModuleCount;
+    NativeModuleRef nativeModuleRef{new NativeModule{this, std::nullopt, result, std::move(nativeProtos)}};
+    ++anonymousModuleCount;
 
-        return nativeModuleRef;
-    }
-    else
-    {
-        uint8_t* nativeData = nullptr;
-        size_t sizeNativeData = 0;
-        uint8_t* codeStart = nullptr;
-        if (!codeAllocator->allocate_DEPRECATED(data, int(dataSize), code, int(codeSize), nativeData, sizeNativeData, codeStart))
-        {
-            return {};
-        }
-
-        NativeModuleRef nativeModuleRef{new NativeModule{this, std::nullopt, codeStart, std::move(nativeProtos)}};
-        ++anonymousModuleCount;
-
-        return nativeModuleRef;
-    }
+    return nativeModuleRef;
 }
 
 void SharedCodeAllocator::eraseNativeModuleIfUnreferenced(const NativeModule& nativeModule)
@@ -353,8 +287,7 @@ void SharedCodeAllocator::eraseNativeModuleIfUnreferenced(const NativeModule& na
     if (nativeModule.getRefcount() != 0)
         return;
 
-    if (FFlag::LuauCodegenFreeBlocks)
-        codeAllocator->deallocate(nativeModule.getCodeAllocationData());
+    codeAllocator->deallocate(nativeModule.getCodeAllocationData());
 
     if (const std::optional<ModuleId>& moduleId = nativeModule.getModuleId())
     {

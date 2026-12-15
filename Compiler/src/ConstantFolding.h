@@ -20,8 +20,8 @@ struct Constant
         Type_Nil,
         Type_Boolean,
         Type_Number,
-        Type_Integer,
-        Type_Vector,
+        Type_Vectorf,
+        Type_Vectord,
         Type_String,
         Type_Table,
     };
@@ -33,8 +33,8 @@ struct Constant
     {
         bool valueBoolean;
         double valueNumber;
-        int64_t valueInteger64;
-        float valueVector[4];
+        float valueVectorf[4];
+        double valueVectord[4];
         size_t valueTable;                 // index pointing to constant table entry with table's constant properties
         const char* valueString = nullptr; // length stored in stringLength
     };
@@ -55,7 +55,6 @@ struct Constant
 enum TableConstantKind
 {
     ConstantTable,
-    ConstantOther,
     NotConstant
 };
 
@@ -78,8 +77,8 @@ struct LocalConstantChange
 using ExprConstantChangeLog = std::vector<ExprConstantChange>;
 using LocalConstantChangeLog = std::vector<LocalConstantChange>;
 
-void undoChanges(DenseHashMap<AstExpr*, Constant>& constants, const ExprConstantChangeLog& changes);
-void undoChanges(DenseHashMap<AstLocal*, Constant>& locals, const LocalConstantChangeLog& changes);
+void undoChanges(DenseHashMap<AstExpr*, Constant>& constants, ExprConstantChangeLog& changes, size_t offset);
+void undoChanges(DenseHashMap<AstLocal*, Constant>& locals, LocalConstantChangeLog& changes, size_t offset);
 
 void foldConstants(
     DenseHashMap<AstExpr*, Constant>& constants,
@@ -87,6 +86,7 @@ void foldConstants(
     DenseHashMap<AstLocal*, Constant>& locals,
     const DenseHashMap<AstExprCall*, int>* builtins,
     bool foldLibraryK,
+    bool vectorDoublePrecision,
     LibraryMemberConstantCallback libraryMemberConstantCb,
     AstNode* root,
     AstNameTable& stringTable,

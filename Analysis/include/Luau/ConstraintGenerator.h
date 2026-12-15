@@ -3,8 +3,10 @@
 
 #include "Luau/Ast.h"
 #include "Luau/Constraint.h"
+#include "Luau/ConstraintGraph.h"
 #include "Luau/ConstraintSet.h"
 #include "Luau/ControlFlow.h"
+#include "Luau/ControlFlowGraph.h"
 #include "Luau/DataFlowGraph.h"
 #include "Luau/HashUtil.h"
 #include "Luau/InsertionOrderedMap.h"
@@ -13,10 +15,11 @@
 #include "Luau/NotNull.h"
 #include "Luau/Polarity.h"
 #include "Luau/Refinement.h"
-#include "Luau/Set.h"
+#include "Luau/DenseHash.h"
 #include "Luau/Symbol.h"
 #include "Luau/TypeFwd.h"
 #include "Luau/TypeIds.h"
+#include "Luau/TypeStateMap.h"
 #include "Luau/TypeUtils.h"
 
 #include <memory>
@@ -66,8 +69,22 @@ struct Checkpoint
 
 struct ClassDeclRecord
 {
-    AstStatClass* dataDecl = nullptr;
-    TypeId ty = nullptr;
+    ClassDeclRecord(TypeId classTy, TypeId instanceTy, DenseHashMap<AstName, TypeId> memberTypes)
+        : classTy(classTy)
+        , instanceTy(instanceTy)
+        , memberTypes(std::move(memberTypes))
+    {
+        LUAU_ASSERT(classTy);
+        LUAU_ASSERT(instanceTy);
+    }
+
+    // The type of the class object itself.
+    TypeId classTy;
+
+    // The type of an instance of the class.
+    TypeId instanceTy;
+
+    DenseHashMap<AstName, TypeId> memberTypes;
 };
 
 struct ConstraintGenerator
@@ -78,6 +95,7 @@ struct ConstraintGenerator
     std::vector<std::pair<Location, ScopePtr>> scopes;
 
     ModulePtr module;
+    std::shared_ptr<ModuleName> sharedModuleName;
     NotNull<BuiltinTypes> builtinTypes;
     const NotNull<TypeArena> arena;
     // The root scope of the module we're generating constraints for.
@@ -99,8 +117,9 @@ struct ConstraintGenerator
     // might have.
     //
     // See the functions recordInferredBinding and fillInInferredBindings.
-    DenseHashMap<Symbol, InferredBinding> inferredBindings{{}};
+    DenseHashMap<Symbol, InferredBinding> inferredBindings;
 
+    // Remove constraints, freeTypes, and scopeToFunction with LuauCyclicRequireTypeInference: these move to ConstraintGraph (cgraph).
     // Constraints that go straight to the solver.
     std::vector<ConstraintPtr> constraints;
 
@@ -108,10 +127,10 @@ struct ConstraintGenerator
     TypeIds freeTypes;
 
     // Map a function's signature scope back to its signature type.
-    DenseHashMap<Scope*, TypeId> scopeToFunction{nullptr};
+    DenseHashMap<Scope*, TypeId> scopeToFunction;
 
     // The private scope of type aliases for which the type parameters belong to.
-    DenseHashMap<const AstStatTypeAlias*, ScopePtr> astTypeAliasDefiningScopes{nullptr};
+    DenseHashMap<const AstStatTypeAlias*, ScopePtr> astTypeAliasDefiningScopes;
 
     NotNull<const DataFlowGraph> dfg;
     RefinementArena refinementArena;
@@ -126,7 +145,7 @@ struct ConstraintGenerator
 
     // Needed to register all available type functions for execution at later stages.
     NotNull<TypeFunctionRuntime> typeFunctionRuntime;
-    DenseHashMap<const AstStatTypeFunction*, ScopePtr> astTypeFunctionEnvironmentScopes{nullptr};
+    DenseHashMap<const AstStatTypeFunction*, ScopePtr> astTypeFunctionEnvironmentScopes;
 
     // Needed to resolve modules to make 'require' import types properly.
     NotNull<ModuleResolver> moduleResolver;
@@ -139,15 +158,22 @@ struct ConstraintGenerator
     std::function<void(const ModuleName&, const ScopePtr&)> prepareModuleScope;
     std::vector<RequireCycle> requireCycles;
 
-    DenseHashMap<TypeId, TypeIds> localTypes{nullptr};
+    DenseHashMap<TypeId, TypeIds> localTypes;
 
-    DenseHashMap<AstExpr*, Inference> inferredExprCache{nullptr};
+    DenseHashMap<AstExpr*, Inference> inferredExprCache;
 
-    DenseHashMap<AstLocal*, ClassDeclRecord> classDeclRecords{nullptr};
+    DenseHashMap<AstLocal*, std::unique_ptr<ClassDeclRecord>> classDeclRecords;
+    DenseHashSet<AstStatClass*> duplicateClassDecls;
 
     DcrLogger* logger;
 
     bool recursionLimitMet = false;
+
+    NotNull<ConstraintGraph> cgraph;
+
+    TypeStateMap* typestate = nullptr;
+    // Defer module-level generalization constraints to the solver so that we can generalize them after all other constraints have been solved.
+    ConstraintPtr moduleGeneralizationConstraint;
 
     ConstraintGenerator(
         ModulePtr module,
@@ -161,7 +187,9 @@ struct ConstraintGenerator
         std::function<void(const ModuleName&, const ScopePtr&)> prepareModuleScope,
         DcrLogger* logger,
         NotNull<DataFlowGraph> dfg,
-        std::vector<RequireCycle> requireCycles
+        std::vector<RequireCycle> requireCycles,
+        NotNull<ConstraintGraph> cgraph,
+        TypeStateMap* typestate = nullptr
     );
 
     ConstraintSet run(AstStatBlock* block);
@@ -187,11 +215,13 @@ private:
 
     std::vector<TypeId> unionsToSimplify;
 
-    Set<AstName> uninitializedGlobals{{}};
+    DenseHashSet<AstName> uninitializedGlobals;
 
     Polarity polarity = Polarity::None;
 
-    DenseHashMap<std::pair<TypeId, std::string>, TypeId, PairHash<TypeId, std::string>> propIndexPairsSeen{{nullptr, ""}};
+    DenseHashMap<std::pair<TypeId, std::string>, TypeId, PairHash<TypeId, std::string>> propIndexPairsSeen;
+    // Used for private fields of user defined classes
+    DenseHashMap<std::pair<TypeId, std::string>, TypeId, PairHash<TypeId, std::string>> privatePropIndexPairsSeen;
 
     // Used to keep track of when we are inside a large table and should
     // opt *not* to do type inference for singletons.
@@ -276,6 +306,8 @@ private:
     void applyRefinements(const ScopePtr& scope, Location location, RefinementId refinement);
 
     LUAU_NOINLINE void prototypeTypeDefinitions(const ScopePtr& scope, AstStatBlock* block);
+    ClassDeclRecord prototypeClass(const ScopePtr& scope, AstStatClass* classDecl, TypeId classObjectTy, Name className);
+    TypeId resolveSuperclass(const ScopePtr& scope, AstStatClass* statClass, TypeId superValueTy);
 
     ControlFlow visitBlockWithoutChildScope(const ScopePtr& scope, AstStatBlock* block);
 
@@ -295,12 +327,19 @@ private:
     ControlFlow visit(const ScopePtr& scope, AstStatTypeAlias* alias);
     ControlFlow visit(const ScopePtr& scope, AstStatTypeFunction* function);
     ControlFlow visit(const ScopePtr& scope, AstStatDeclareGlobal* declareGlobal);
-    ControlFlow visit(const ScopePtr& scope, AstStatDeclareExternType* declareExternType);
-    ControlFlow visit(const ScopePtr& scope, AstStatDeclareFunction* declareFunction);
+    ControlFlow visit(const ScopePtr& scope, AstStatDeclareExternType* declaredExternType);
+    ControlFlow visit(const ScopePtr& scope, AstStatDeclareFunction* global);
     ControlFlow visit(const ScopePtr& scope, AstStatClass* statClass);
     ControlFlow visit(const ScopePtr& scope, AstStatError* error);
 
-    InferencePack checkPack(const ScopePtr& scope, AstArray<AstExpr*> exprs, const std::vector<std::optional<TypeId>>& expectedTypes = {});
+
+    InferencePack checkPack(
+        const ScopePtr& scope,
+        AstArray<AstExpr*> exprs,
+        const std::vector<std::optional<TypeId>>& expectedTypes,
+        bool generalize
+    );
+
     InferencePack checkPack(
         const ScopePtr& scope,
         AstExpr* expr,
@@ -308,13 +347,14 @@ private:
         bool generalize = true
     );
 
-    InferencePack checkPack(const ScopePtr& scope, AstExprCall* call);
+    InferencePack checkPack(const ScopePtr& scope, AstExprCall* call, std::optional<TypeId> expectedType = std::nullopt);
     InferencePack checkExprCall(
         const ScopePtr& scope,
         AstExprCall* call,
         TypeId fnType,
         Checkpoint funcBeginCheckpoint,
-        Checkpoint funcEndCheckpoint
+        Checkpoint funcEndCheckpoint,
+        std::optional<TypeId> expectedType
     );
 
     /**
@@ -338,7 +378,14 @@ private:
     Inference check(const ScopePtr& scope, AstExprConstantBool* boolExpr, std::optional<TypeId> expectedType, bool forceSingleton);
     Inference check(const ScopePtr& scope, AstExprLocal* local);
     Inference check(const ScopePtr& scope, AstExprGlobal* global);
-    Inference checkIndexName(const ScopePtr& scope, const RefinementKey* key, AstExpr* indexee, const std::string& index, Location indexLocation);
+    Inference checkIndexName(
+        const ScopePtr& scope,
+        const RefinementKey* key,
+        AstExpr* indexee,
+        const std::string& index,
+        Location indexLocation,
+        bool privateFieldAccess = false
+    );
     Inference check(const ScopePtr& scope, AstExprIndexName* indexName);
     Inference check(const ScopePtr& scope, AstExprIndexExpr* indexExpr);
     Inference check(const ScopePtr& scope, AstExprFunction* func, std::optional<TypeId> expectedType, bool generalize);
@@ -356,7 +403,9 @@ private:
     Inference check(const ScopePtr& scope, AstExprTypeAssertion* typeAssert);
     Inference check(const ScopePtr& scope, AstExprInterpString* interpString);
     Inference check(const ScopePtr& scope, AstExprInstantiate* explicitTypeInstantiation);
-    Inference check(const ScopePtr& scope, AstExprTable* expr, std::optional<TypeId> expectedType);
+
+    Inference check(const ScopePtr& scope, AstExprTable* expr, std::optional<TypeId> expectedType, bool generalize);
+
     std::tuple<TypeId, TypeId, RefinementId> checkBinary(
         const ScopePtr& scope,
         AstExprBinary::Op op,
@@ -368,7 +417,7 @@ private:
     void visitLValue(const ScopePtr& scope, AstExpr* expr, TypeId rhsType);
     void visitLValue(const ScopePtr& scope, AstExprLocal* local, TypeId rhsType);
     void visitLValue(const ScopePtr& scope, AstExprGlobal* global, TypeId rhsType);
-    void visitLValue(const ScopePtr& scope, AstExprIndexName* indexName, TypeId rhsType);
+    void visitLValue(const ScopePtr& scope, AstExprIndexName* expr, TypeId rhsType);
     void visitLValue(const ScopePtr& scope, AstExprIndexExpr* indexExpr, TypeId rhsType);
 
     struct FunctionSignature
@@ -549,6 +598,14 @@ private:
     void updateRValueRefinements(const ScopePtr& scope, DefId def, TypeId ty) const;
     void updateRValueRefinements(Scope* scope, DefId def, TypeId ty) const;
     void resolveGenericDefaultParameters(const ScopePtr& defnScope, AstStatTypeAlias* alias, const TypeFun& fun);
+
+    // Takes an expression and returns the reaching definition
+    TypeId getRHSType(AstExpr* expr) const;
+    // Takes a symbol and returns the type representing the total domain of that local variable
+    TypeId getLocalDomain(Symbol sym) const;
+    void expandDomain(AstExpr* l, TypeId rhs) const;
+    void expandDomain(AstLocal* l, TypeId rhs) const;
+    void expandDomain(AstExprGlobal* global, TypeId rhs) const;
 };
 
 } // namespace Luau

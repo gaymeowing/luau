@@ -11,7 +11,7 @@ using namespace Luau;
 
 LUAU_FASTFLAG(LuauCheckFunctionStatementTypes)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauPropagateFreeTypesIntoUnionAndIntersectionBounds)
+LUAU_FASTFLAG(LuauFixNormalizeFunctionIntersections)
 
 TEST_SUITE_BEGIN("IntersectionTypes");
 
@@ -436,10 +436,9 @@ local a: XYZ = 3
     {
         const std::string expected = "Expected this to be 'X & Y & Z', but got 'number'; \n"
                                      "this is because \n\t"
-                                     " * the 1st component of the intersection is `X`, and `number` is not a subtype of `X`\n\t"
-                                     " * the 2nd component of the intersection is `Y`, and `number` is not a subtype of `Y`\n\t"
-                                     " * the 3rd component of the intersection is `Z`, and `number` is not a subtype of `Z`";
-
+                                     " * `number` is not a subtype of `X`\n\t"
+                                     " * `number` is not a subtype of `Y`\n\t"
+                                     " * `number` is not a subtype of `Z`";
         CHECK_EQ(expected, toString(result.errors[0]));
     }
     else
@@ -472,9 +471,9 @@ end
     {
         const std::string expected = "Expected this to be 'number', but got 'X & Y & Z'; \n"
                                      "this is because \n\t"
-                                     " * the 1st component of the intersection is `X`, which is not a subtype of `number`\n\t"
-                                     " * the 2nd component of the intersection is `Y`, which is not a subtype of `number`\n\t"
-                                     " * the 3rd component of the intersection is `Z`, which is not a subtype of `number`";
+                                     " * `X` is not a subtype of `number`\n\t"
+                                     " * `Y` is not a subtype of `number`\n\t"
+                                     " * `Z` is not a subtype of `number`";
         CHECK_EQ(expected, toString(result.errors[0]));
     }
     else
@@ -524,8 +523,8 @@ TEST_CASE_FIXTURE(Fixture, "intersect_bool_and_false")
     {
         const std::string expected = "Expected this to be 'true', but got 'boolean & false'; \n"
                                      "this is because \n\t"
-                                     " * the 1st component of the intersection is `boolean`, which is not a subtype of `true`\n\t"
-                                     " * the 2nd component of the intersection is `false`, which is not a subtype of `true`";
+                                     " * `boolean` is not a subtype of `true`\n\t"
+                                     " * `false` is not a subtype of `true`";
         CHECK_EQ(expected, toString(result.errors[0]));
     }
     else
@@ -548,9 +547,8 @@ TEST_CASE_FIXTURE(Fixture, "intersect_false_and_bool_and_false")
     {
         const std::string expected = "Expected this to be 'true', but got 'boolean & false & false'; \n"
                                      "this is because \n\t"
-                                     " * the 1st component of the intersection is `false`, which is not a subtype of `true`\n\t"
-                                     " * the 2nd component of the intersection is `boolean`, which is not a subtype of `true`\n\t"
-                                     " * the 3rd component of the intersection is `false`, which is not a subtype of `true`";
+                                     " * `boolean` is not a subtype of `true`\n\t"
+                                     " * `false` is not a subtype of `true`";
         CHECK_EQ(expected, toString(result.errors[0]));
     }
     else
@@ -570,29 +568,21 @@ TEST_CASE_FIXTURE(Fixture, "intersect_saturate_overloaded_functions")
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        // clang-format off
-        const std::string expected1 =
-            "Expected this to be\n"
-            "\t'(nil) -> nil'\n"
-            "but got\n"
-            "\t'((number?) -> number?) & ((string?) -> string?)'; \n"
-            "this is because \n"
-            "\t * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the union as `number` and it returns the 1st entry in the type pack is `nil`, and `number` is not a subtype of `nil`\n"
-            "\t * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the union as `string` and it returns the 1st entry in the type pack is `nil`, and `string` is not a subtype of `nil`"
-        ;
-        const std::string expected2 =
-            "Expected this to be\n"
-            "	'(number) -> number'\n"
-            "but got\n"
-            "	'((number?) -> number?) & ((string?) -> string?)';\n"
-            "this is because\n"
-            "	 * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 2nd component of the union as `nil` and it returns the 1st entry in the type pack is `number`, and `nil` is not a subtype of `number`\n"
-            "	 * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the union as `string` and it returns the 1st entry in the type pack is `number`, and `string` is not a subtype of `number`\n"
-            "	 * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 2nd component of the union as `nil` and it returns the 1st entry in the type pack is `number`, and `nil` is not a subtype of `number`\n"
-            "	 * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which has the 1st component of the union as `string` and it takes the 1st entry in the type pack is `number`, and `string` is not a supertype of `number`\n"
-            "	 * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which has the 2nd component of the union as `nil` and it takes the 1st entry in the type pack is `number`, and `nil` is not a supertype of `number`\n"
-        ;
-        // clang-format on
+        const std::string expected1 = "Expected this to be\n"
+                                      "\t'(nil) -> nil'\n"
+                                      "but got\n"
+                                      "\t'((number?) -> number?) & ((string?) -> string?)'; \n"
+                                      "this is because \n"
+                                      "\t * Expected the return type to be `nil`, but got `number`\n"
+                                      "\t * Expected the return type to be `nil`, but got `string`";
+        const std::string expected2 = "Expected this to be\n"
+                                      "\t'(number) -> number'\n"
+                                      "but got\n"
+                                      "\t'((number?) -> number?) & ((string?) -> string?)'; \n"
+                                      "this is because \n"
+                                      "\t * Expected the 1st parameter to be a supertype of `number`, but got `string?`\n"
+                                      "\t * Expected the return type to be `number`, but got `nil`\n"
+                                      "\t * Expected the return type to be `number`, but got `string`";
 
         CHECK_LONG_STRINGS_EQ(expected1, toString(result.errors.at(0)));
         CHECK_LONG_STRINGS_EQ(expected2, toString(result.errors.at(1)));
@@ -644,11 +634,8 @@ TEST_CASE_FIXTURE(Fixture, "intersection_of_tables")
     if (!FFlag::DebugLuauForceOldSolver)
     {
         const std::string expected = "Expected this to be '{ p: nil }', but got '{ p: number?, q: number?, r: number? } & { p: number?, q: string? }'"
-                                     "; \nthis is because \n\t"
-                                     " * in the 1st component of the intersection, accessing `p` has the 1st component of the union as `number` and "
-                                     "accessing `p` results in `nil`, and `number` is not exactly `nil`\n\t"
-                                     " * in the 2nd component of the intersection, accessing `p` has the 1st component of the union as `number` and "
-                                     "accessing `p` results in `nil`, and `number` is not exactly `nil`";
+                                     "; \n"
+                                     "Expected property `p` to be exactly `nil`, but got `number`";
         CHECK_EQ(expected, toString(result.errors[0]));
     }
     else
@@ -677,17 +664,12 @@ TEST_CASE_FIXTURE(Fixture, "intersection_of_tables_with_top_properties")
             "but got\n"
             "\t'{ p: number?, q: any } & { p: unknown, q: string? }'; \n"
             "this is because \n"
-            "\t * in the 1st component of the intersection, accessing `p` has the 1st component of the union as `number` and accessing `p` has the 1st component of the union as `string`, and `number` is not exactly `string`\n"
-            "\t * in the 1st component of the intersection, accessing `p` has the 1st component of the union as `number` and accessing `p` has the 2nd component of the union as `nil`, and `number` is not exactly `nil`\n"
-            "\t * in the 1st component of the intersection, accessing `p` has the 2nd component of the union as `nil` and accessing `p` has the 1st component of the union as `string`, and `nil` is not exactly `string`\n"
-            "\t * in the 1st component of the intersection, accessing `q` results in `any` and accessing `q` has the 1st component of the union as `number`, and `any` is not exactly `number`\n"
-            "\t * in the 1st component of the intersection, accessing `q` results in `any` and accessing `q` has the 2nd component of the union as `nil`, and `any` is not exactly `nil`\n"
-            "\t * in the 2nd component of the intersection, accessing `p` results in `unknown` and accessing `p` has the 1st component of the union as `string`, and `unknown` is not exactly `string`\n"
-            "\t * in the 2nd component of the intersection, accessing `p` results in `unknown` and accessing `p` has the 2nd component of the union as `nil`, and `unknown` is not exactly `nil`\n"
-            "\t * in the 2nd component of the intersection, accessing `q` has the 1st component of the union as `string` and accessing `q` has the 1st component of the union as `number`, and `string` is not exactly `number`\n"
-            "\t * in the 2nd component of the intersection, accessing `q` has the 1st component of the union as `string` and accessing `q` has the 2nd component of the union as `nil`, and `string` is not exactly `nil`\n"
-            "\t * in the 2nd component of the intersection, accessing `q` has the 2nd component of the union as `nil` and accessing `q` has the 1st component of the union as `number`, and `nil` is not exactly `number`\n"
-        ;
+            "\t * Expected property `p` to be exactly `string?`, but got `number`\n"
+            "\t * Expected property `p` to be exactly `string?`, but got `unknown`\n"
+            "\t * Expected property `p` to be exactly `string`, but got `number?`\n"
+            "\t * Expected property `q` to be exactly `number?`, but got `any`\n"
+            "\t * Expected property `q` to be exactly `number?`, but got `string`\n"
+            "\t * Expected property `q` to be exactly `number`, but got `string?`";
         // clang-format on
 
         CHECK_LONG_STRINGS_EQ(expected, toString(result.errors.at(0)));
@@ -727,32 +709,23 @@ TEST_CASE_FIXTURE(Fixture, "overloaded_functions_returning_intersections")
     if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(2, result);
-        // clang-format off
-        const std::string expected1 =
-            "Expected this to be\n"
-            "	'(nil) -> { p: number, q: number, r: number }'\n"
-            "but got\n"
-            "	'((number?) -> { p: number } & { q: number }) & ((string?) -> { p: number } & { r: number })'; \n"
-            "this is because \n"
-            "	 * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the intersection as `{ p: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ p: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 2nd component of the intersection as `{ q: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ q: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the intersection as `{ p: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ p: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 2nd component of the intersection as `{ r: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ r: number }` is not a subtype of `{ p: number, q: number, r: number }`"
-        ;
-        const std::string expected2 =
-            "Expected this to be\n"
-            "	'(number?) -> { p: number, q: number, r: number }'\n"
-            "but got\n"
-            "	'((number?) -> { p: number } & { q: number }) & ((string?) -> { p: number } & { r: number })'; \n"
-            "this is because \n"
-            "	 * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the intersection as `{ p: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ p: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 2nd component of the intersection as `{ q: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ q: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of the intersection as `{ p: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ p: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 2nd component of the intersection as `{ r: number }` and it returns the 1st entry in the type pack is `{ p: number, q: number, r: number }`, and `{ r: number }` is not a subtype of `{ p: number, q: number, r: number }`\n"
-            "	 * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which has the 1st component of the union as `string` and it takes the 1st entry in the type pack has the 1st component of the union as `number`, and `string` is not a supertype of `number`\n"
-            "	 * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which has the 2nd component of the union as `nil` and it takes the 1st entry in the type pack has the 1st component of the union as `number`, and `nil` is not a supertype of `number`"
-        ;
-        // clang-format on
+        const std::string expected1 = "Expected this to be\n\t"
+                                      "'(nil) -> { p: number, q: number, r: number }'"
+                                      "\nbut got\n\t"
+                                      "'((number?) -> { p: number } & { q: number }) & ((string?) -> { p: number } & { r: number })'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the return type to be `{ p: number, q: number, r: number }`, but got `{ p: number }`\n\t"
+                                      " * Expected the return type to be `{ p: number, q: number, r: number }`, but got `{ q: number }`\n\t"
+                                      " * Expected the return type to be `{ p: number, q: number, r: number }`, but got `{ r: number }`";
+        const std::string expected2 = "Expected this to be\n\t"
+                                      "'(number?) -> { p: number, q: number, r: number }'"
+                                      "\nbut got\n\t"
+                                      "'((number?) -> { p: number } & { q: number }) & ((string?) -> { p: number } & { r: number })'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the 1st parameter to be a supertype of `number`, but got `string?`\n\t"
+                                      " * Expected the return type to be `{ p: number, q: number, r: number }`, but got `{ p: number }`\n\t"
+                                      " * Expected the return type to be `{ p: number, q: number, r: number }`, but got `{ q: number }`\n\t"
+                                      " * Expected the return type to be `{ p: number, q: number, r: number }`, but got `{ r: number }`";
 
         CHECK_LONG_STRINGS_EQ(expected1, toString(result.errors.at(0)));
         CHECK_LONG_STRINGS_EQ(expected2, toString(result.errors.at(1)));
@@ -845,43 +818,22 @@ TEST_CASE_FIXTURE(Fixture, "overloaded_functions_mentioning_generic_packs")
         CHECK_EQ(toString(tm2->wantedType), "(nil, b...) -> (nil, a...)");
         CHECK_EQ(toString(tm2->givenType), "((number?, a...) -> (number?, b...)) & ((string?, a...) -> (string?, b...))");
 
-        const std::string expected1 =
-            "Expected this to be\n\t"
-            "'(nil, a...) -> (nil, b...)'"
-            "\nbut got\n\t"
-            "'((number?, a...) -> (number?, b...)) & ((string?, a...) -> (string?, b...))'"
-            "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `number` and it returns the 1st entry in the type pack is `nil`, and `number` is not a subtype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `string` and it returns the 1st entry in the type pack is `nil`, and `string` is not a subtype of `nil`";
-
-        const std::string expected2 =
-            "Expected this to be\n\t"
-            "'(nil, b...) -> (nil, a...)'"
-            "\nbut got\n\t"
-            "'((number?, a...) -> (number?, b...)) & ((string?, a...) -> (string?, b...))'"
-            "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function returns a tail of `b...` and it returns a tail of `a...`, and `b...` is "
-            "not a "
-            "subtype of `a...`\n\t"
-            " * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `number` and it returns the 1st entry in the type pack is `nil`, and `number` is not a subtype of `nil`\n\t"
-            " * in the 1st component of the intersection, the function takes a tail of `a...` and it takes a tail of `b...`, and `a...` is not "
-            "a "
-            "supertype of `b...`\n\t"
-            " * in the 2nd component of the intersection, the function returns a tail of `b...` and it returns a tail of `a...`, and `b...` is "
-            "not a "
-            "subtype of `a...`\n\t"
-            " * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `string` and it returns the 1st entry in the type pack is `nil`, and `string` is not a subtype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function takes a tail of `a...` and it takes a tail of `b...`, and `a...` is not "
-            "a "
-            "supertype of `b...`";
+        const std::string expected1 = "Expected this to be\n\t"
+                                      "'(nil, a...) -> (nil, b...)'"
+                                      "\nbut got\n\t"
+                                      "'((number?, a...) -> (number?, b...)) & ((string?, a...) -> (string?, b...))'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the 1st return value to be `nil`, but got `number`\n\t"
+                                      " * Expected the 1st return value to be `nil`, but got `string`";
+        const std::string expected2 = "Expected this to be\n\t"
+                                      "'(nil, b...) -> (nil, a...)'"
+                                      "\nbut got\n\t"
+                                      "'((number?, a...) -> (number?, b...)) & ((string?, a...) -> (string?, b...))'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the 1st return value to be `nil`, but got `number`\n\t"
+                                      " * Expected the 1st return value to be `nil`, but got `string`\n\t"
+                                      " * Expected the parameter type pack tail to be a supertype of `b...`, but got `a...`\n\t"
+                                      " * Expected the return type pack tail to be `a...`, but got `b...`";
 
         CHECK_EQ(expected1, toString(result.errors[0]));
         CHECK_EQ(expected2, toString(result.errors[1]));
@@ -958,34 +910,21 @@ TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_never_result")
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        const std::string expected1 =
-            "Expected this to be\n\t"
-            "'(number?) -> number'"
-            "\nbut got\n\t"
-            "'((nil) -> never) & ((number) -> number)'"
-            "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function takes the 1st entry in the type pack which is `number` and it takes the "
-            "1st "
-            "entry in the type pack has the 2nd component of the union as `nil`, and `number` is not a supertype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which is `nil` and it takes the "
-            "1st "
-            "entry in the type pack has the 1st component of the union as `number`, and `nil` is not a supertype of `number`";
-
-        const std::string expected2 =
-            "Expected this to be\n\t"
-            "'(number?) -> never'"
-            "\nbut got\n\t"
-            "'((nil) -> never) & ((number) -> number)'"
-            "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function returns the 1st entry in the type pack which is `number` and it returns "
-            "the "
-            "1st entry in the type pack is `never`, and `number` is not a subtype of `never`\n\t"
-            " * in the 1st component of the intersection, the function takes the 1st entry in the type pack which is `number` and it takes the "
-            "1st "
-            "entry in the type pack has the 2nd component of the union as `nil`, and `number` is not a supertype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which is `nil` and it takes the "
-            "1st "
-            "entry in the type pack has the 1st component of the union as `number`, and `nil` is not a supertype of `number`";
+        const std::string expected1 = "Expected this to be\n\t"
+                                      "'(number?) -> number'"
+                                      "\nbut got\n\t"
+                                      "'((nil) -> never) & ((number) -> number)'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the 1st parameter to be a supertype of `nil`, but got `number`\n\t"
+                                      " * Expected the 1st parameter to be a supertype of `number`, but got `nil`";
+        const std::string expected2 = "Expected this to be\n\t"
+                                      "'(number?) -> never'"
+                                      "\nbut got\n\t"
+                                      "'((nil) -> never) & ((number) -> number)'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the 1st parameter to be a supertype of `nil`, but got `number`\n\t"
+                                      " * Expected the 1st parameter to be a supertype of `number`, but got `nil`\n\t"
+                                      " * Expected the return type to be `never`, but got `number`";
 
         CHECK_EQ(expected1, toString(result.errors[0]));
         CHECK_EQ(expected2, toString(result.errors[1]));
@@ -1014,40 +953,23 @@ TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_never_arguments")
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
-        const std::string expected1 =
-            "Expected this to be\n\t"
-            "'(never) -> nil'"
-            "\nbut got\n\t"
-            "'((never) -> string?) & ((number) -> number?)'"
-            "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `number` and it returns the 1st entry in the type pack is `nil`, and `number` is not a subtype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `string` and it returns the 1st entry in the type pack is `nil`, and `string` is not a subtype of `nil`";
-
-        const std::string expected2 =
-            "Expected this to be\n\t"
-            "'(number?) -> nil'"
-            "\nbut got\n\t"
-            "'((never) -> string?) & ((number) -> number?)'"
-            "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `number` and it returns the 1st entry in the type pack is `nil`, and `number` is not a subtype of `nil`\n\t"
-            " * in the 1st component of the intersection, the function takes the 1st entry in the type pack which is `number` and it takes the "
-            "1st "
-            "entry in the type pack has the 2nd component of the union as `nil`, and `number` is not a supertype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function returns the 1st entry in the type pack which has the 1st component of "
-            "the "
-            "union as `string` and it returns the 1st entry in the type pack is `nil`, and `string` is not a subtype of `nil`\n\t"
-            " * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which is `never` and it takes the "
-            "1st "
-            "entry in the type pack has the 1st component of the union as `number`, and `never` is not a supertype of `number`\n\t"
-            " * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which is `never` and it takes the "
-            "1st "
-            "entry in the type pack has the 2nd component of the union as `nil`, and `never` is not a supertype of `nil`";
+        const std::string expected1 = "Expected this to be\n\t"
+                                      "'(never) -> nil'"
+                                      "\nbut got\n\t"
+                                      "'((never) -> string?) & ((number) -> number?)'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the return type to be `nil`, but got `number`\n\t"
+                                      " * Expected the return type to be `nil`, but got `string`";
+        const std::string expected2 = "Expected this to be\n\t"
+                                      "'(number?) -> nil'"
+                                      "\nbut got\n\t"
+                                      "'((never) -> string?) & ((number) -> number?)'"
+                                      "; \nthis is because \n\t"
+                                      " * Expected the 1st parameter to be a supertype of `nil`, but got `never`\n\t"
+                                      " * Expected the 1st parameter to be a supertype of `nil`, but got `number`\n\t"
+                                      " * Expected the 1st parameter to be a supertype of `number`, but got `never`\n\t"
+                                      " * Expected the return type to be `nil`, but got `number`\n\t"
+                                      " * Expected the return type to be `nil`, but got `string`";
 
         CHECK_EQ(expected1, toString(result.errors[0]));
         CHECK_EQ(expected2, toString(result.errors[1]));
@@ -1087,6 +1009,8 @@ TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_overlapping_results_and_
 
 TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_weird_typepacks_1")
 {
+    ScopedFastFlag sff{FFlag::LuauFixNormalizeFunctionIntersections, true};
+
     CheckResult result = check(R"(
         function f<a...,b...>()
             function g(x : (() -> a...) & (() -> b...))
@@ -1096,18 +1020,12 @@ TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_weird_typepacks_1")
         end
     )");
 
-    if (!FFlag::DebugLuauForceOldSolver)
-    {
-        LUAU_REQUIRE_NO_ERRORS(result);
-    }
-    else
-    {
-        LUAU_REQUIRE_ERROR_COUNT(1, result);
-        CHECK_EQ(
-            toString(result.errors[0]),
-            "Expected this to be '() -> ()', but got '(() -> (a...)) & (() -> (b...))'; none of the intersection parts are compatible"
-        );
-    }
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    const TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(tm);
+
+    CHECK("() -> ()" == toString(tm->wantedType));
+    CHECK("(() -> (a...)) & (() -> (b...))" == toString(tm->givenType));
 }
 
 TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_weird_typepacks_2")
@@ -1194,18 +1112,12 @@ TEST_CASE_FIXTURE(Fixture, "overloadeded_functions_with_weird_typepacks_4")
             "\nbut got\n\t"
             "'((a...) -> ()) & ((number, a...) -> number)'"
             "; \nthis is because \n\t"
-            " * in the 1st component of the intersection, the function takes a tail of `a...` and it takes the portion of the type pack "
-            "starting at "
-            "index 0 to the end`number?`, and `a...` is not a supertype of `number?`\n\t"
-            " * in the 2nd component of the intersection, the function returns is `number` and it returns `()`, and `number` is not a subtype "
-            "of "
-            "`()`\n\t"
-            " * in the 2nd component of the intersection, the function takes a tail of `a...` and it takes `number?`, and `a...` is not a "
-            "supertype "
-            "of `number?`\n\t"
-            " * in the 2nd component of the intersection, the function takes the 1st entry in the type pack which is `number` and it takes the "
-            "1st "
-            "entry in the type pack has the 2nd component of the union as `nil`, and `number` is not a supertype of `nil`";
+            " * Expected the 1st parameter to be a supertype of `nil`, but got `number`\n\t"
+            " * Expected the return types to be `()`, but got `number`\n\t"
+            " * the parameter type pack tail is `a...` and the parameter types are `number?`, and `a...` is not a supertype of `number?`\n\t"
+            " * the parameter type pack tail is `a...` and the parameters from the 1st onward are `number?`, and `a...` is not a supertype of "
+            "`number?`";
+
         CHECK(expected == toString(result.errors[0]));
     }
     else
@@ -1500,7 +1412,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "narrow_intersection_nevers")
     ScopedFastFlag sffs{FFlag::DebugLuauForceOldSolver, false};
 
     loadDefinition(R"(
-        declare class Player
+        declare extern type Player with
             Character: unknown
         end
     )");
@@ -1520,8 +1432,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "bounds_propagate_into_free_intersection_boun
     /*
      * When unifying 'a <: T & C in a context where T is substituted for 't, we must constrain the lower bound of 't by 'a.
      */
-    ScopedFastFlag sff{FFlag::LuauPropagateFreeTypesIntoUnionAndIntersectionBounds, true};
-
     CheckResult result = check(R"(
         local function f<T>(a: T & string): T
             return a

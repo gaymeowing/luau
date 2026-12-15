@@ -16,8 +16,8 @@
 using namespace Luau;
 
 
-LUAU_FASTFLAG(LuauPropagateTypeAnnotationsInForInLoops)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
+LUAU_FASTFLAG(LuauTypeCheckUseNotIterable)
 
 TEST_SUITE_BEGIN("TypeInferLoops");
 
@@ -225,6 +225,8 @@ TEST_CASE_FIXTURE(Fixture, "for_in_with_an_iterator_of_type_any")
 
 TEST_CASE_FIXTURE(Fixture, "for_in_loop_should_fail_with_non_function_iterator")
 {
+    ScopedFastFlag useNotIterable(FFlag::LuauTypeCheckUseNotIterable, true);
+
     CheckResult result = check(R"(
         local foo = "bar"
         for i, v in foo do
@@ -233,7 +235,10 @@ TEST_CASE_FIXTURE(Fixture, "for_in_loop_should_fail_with_non_function_iterator")
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
 
-    CHECK_EQ("Cannot call a value of type string", toString(result.errors[0]));
+    if (FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("Cannot call a value of type string", toString(result.errors[0]));
+    else
+        CHECK_EQ("`string` is not iterable", toString(result.errors[0]));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_with_just_one_iterator_is_ok")
@@ -272,8 +277,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_loop_with_zero_iterators_dcr")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_with_a_custom_iterator_should_type_check")
 {
-    ScopedFastFlag _{FFlag::LuauPropagateTypeAnnotationsInForInLoops, true};
-
     CheckResult result = check(R"(
         local function range(l, h): () -> number
             return function()
@@ -286,10 +289,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_with_a_custom_iterator_should_type_ch
         end
     )");
 
-    if (FFlag::LuauPropagateTypeAnnotationsInForInLoops)
-        LUAU_REQUIRE_ERROR_COUNT(1, result);
-    else
-        LUAU_REQUIRE_NO_ERRORS(result);
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
 }
 
 TEST_CASE_FIXTURE(Fixture, "for_in_loop_on_error")
@@ -421,6 +421,7 @@ TEST_CASE_FIXTURE(Fixture, "for_in_loop_with_incompatible_args_to_iterator")
         end
     )");
 
+
     // TODO, CLI-177651: The rough bidirectional rule with for-in loops ought to be:
     //
     //  for a, b in c, d, e
@@ -529,6 +530,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "varlist_declared_by_for_in_loop_should_be_fr
             end
         end
     )");
+
 
     if (!FFlag::DebugLuauForceOldSolver)
     {
@@ -856,8 +858,8 @@ TEST_CASE_FIXTURE(Fixture, "loop_iter_no_indexer_nonstrict")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_nil")
 {
-    // CLI-116499 Free types persisting until typechecking time.
-    if (true || FFlag::DebugLuauForceOldSolver)
+#if 0 // CLI-116499 Free types persisting until typechecking time.
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -868,12 +870,13 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_nil")
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     CHECK(toString(result.errors[0]) == "Type 'nil' could not be converted into '{- [a]: b -}'");
+#endif
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_not_enough_returns")
 {
-    // CLI-116500
-    if (true || FFlag::DebugLuauForceOldSolver)
+#if 0 // CLI-116500
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -889,12 +892,13 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_not_enough_returns")
                                 GenericError{"__iter must return at least one value"},
                             }
     );
+#endif
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_ok")
 {
-    // CLI-116500
-    if (true || FFlag::DebugLuauForceOldSolver)
+#if 0 // CLI-116500
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -906,12 +910,13 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_ok")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(0, result);
+#endif
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_ok_with_inference")
 {
-    // CLI-116500
-    if (true || FFlag::DebugLuauForceOldSolver)
+#if 0 // CLI-116500
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -929,6 +934,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "loop_iter_metamethod_ok_with_inference")
     LUAU_REQUIRE_NO_ERRORS(result);
     CHECK(toString(requireType("a")) == "number");
     CHECK(toString(requireType("b")) == "string");
+#endif
 }
 
 TEST_CASE_FIXTURE(Fixture, "for_loop_lower_bound_is_string")
@@ -978,7 +984,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "cli_68448_iterators_need_not_accept_nil")
     LUAU_REQUIRE_NO_ERRORS(result);
     // HACK (CLI-68453): We name this inner table `enum`. For now, use the
     // exhaustive switch to see past it.
-    CHECK(toString(requireType("makeEnum"), {true}) == "<a>({a}) -> { [a]: a }");
+    CHECK(toString(requireType("makeEnum"), {true}) == "<T>({T}) -> { [T]: T }");
 }
 
 TEST_CASE_FIXTURE(Fixture, "iterate_over_free_table")
@@ -1407,7 +1413,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "while_loop_error_in_body")
     if (FFlag::DebugLuauForceOldSolver)
         return;
 
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
         local function foo()
             local x = ""
             while math.random () > 0.5 do
@@ -1416,7 +1422,8 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "while_loop_error_in_body")
             end
             return x
         end
-    )"));
+    )");
+    LUAU_REQUIRE_NO_ERRORS(result);
 
     CHECK_EQ("() -> string", toString(requireType("foo")));
 }
@@ -1425,7 +1432,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "while_loop_assign_different_type")
 {
     ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
         local function takesString(_: string) end
         local function takesNil(_: nil) end
         local function foo()
@@ -1437,7 +1444,8 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "while_loop_assign_different_type")
             end
             return x
         end
-    )"));
+    )");
+    LUAU_REQUIRE_NO_ERRORS(result);
 
     CHECK_EQ("() -> string?", toString(requireType("foo")));
 }
@@ -1534,8 +1542,6 @@ end
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "any_type_in_for_loop_should_propagate")
 {
-    ScopedFastFlag _{FFlag::LuauPropagateTypeAnnotationsInForInLoops, true};
-
     CheckResult result = check(R"(
         --!strict
         function my_iter(): any
@@ -1555,8 +1561,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "any_type_in_for_loop_should_propagate")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "explicit_types_in_for_loop_should_propagate")
 {
-    ScopedFastFlag _{FFlag::LuauPropagateTypeAnnotationsInForInLoops, true};
-
     CheckResult result = check(R"(
         --!strict
         function my_iter(): {[number]: string}
@@ -1576,8 +1580,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "explicit_types_in_for_loop_should_propagate"
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "incorrect_type_annotation_types_in_loop_should_propagate_with_errors")
 {
-    ScopedFastFlag _{FFlag::LuauPropagateTypeAnnotationsInForInLoops, true};
-
     CheckResult result = check(R"(
         --!strict
         function my_iter(): any
@@ -1599,8 +1601,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "incorrect_type_annotation_types_in_loop_shou
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_loop_annotations_apply_to_function_expressions")
 {
-    ScopedFastFlag _{FFlag::LuauPropagateTypeAnnotationsInForInLoops, true};
-
     CheckResult result = check(R"(
         --!strict
         function my_iter(): any
@@ -1624,8 +1624,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_loop_annotations_apply_to_function_ex
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "for_in_loop_annotations_apply_inside_lambdas")
 {
-    ScopedFastFlag _{FFlag::LuauPropagateTypeAnnotationsInForInLoops, true};
-
     CheckResult result = check(R"(
         --!strict
         function my_iter(): any

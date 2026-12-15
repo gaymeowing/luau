@@ -25,7 +25,7 @@ class AssemblyBuilderX64Fixture
 public:
     bool check(void (*f)(AssemblyBuilderX64& build), std::vector<uint8_t> code, std::vector<uint8_t> data = {})
     {
-        AssemblyBuilderX64 build(/* logText= */ false);
+        AssemblyBuilderX64 build(/* logger= */ nullptr, /* features= */ 0);
 
         f(build);
 
@@ -212,7 +212,9 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "FormsOfMov")
     SINGLE_COMPARE(mov(byte[rsi], dil), 0x40, 0x88, 0x3e);
     SINGLE_COMPARE(mov(byte[rsi], r10b), 0x44, 0x88, 0x16);
     SINGLE_COMPARE(mov(wordReg(ebx), 0x3a3d), 0x66, 0xbb, 0x3d, 0x3a);
+    SINGLE_COMPARE(mov(wordReg(r9d), 0x3a3d), 0x66, 0x41, 0xb9, 0x3d, 0x3a);
     SINGLE_COMPARE(mov(word[rsi], 0x3a3d), 0x66, 0xc7, 0x06, 0x3d, 0x3a);
+    SINGLE_COMPARE(mov(word[r9 + 0x12], 0x3a3d), 0x66, 0x41, 0xc7, 0x41, 0x12, 0x3d, 0x3a);
     SINGLE_COMPARE(mov(word[rsi], wordReg(eax)), 0x66, 0x89, 0x06);
     SINGLE_COMPARE(mov(word[rsi], wordReg(edi)), 0x66, 0x89, 0x3e);
     SINGLE_COMPARE(mov(word[rsi], wordReg(r10)), 0x66, 0x44, 0x89, 0x16);
@@ -373,7 +375,7 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "AlignmentOverflow")
 {
     // Test that alignment correctly resizes the code buffer
     {
-        AssemblyBuilderX64 build(/* logText */ false);
+        AssemblyBuilderX64 build(/* logger */ nullptr, /* features= */ 0);
 
         build.ret();
         build.align(8192, AlignmentDataX64::Nop);
@@ -381,7 +383,7 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "AlignmentOverflow")
     }
 
     {
-        AssemblyBuilderX64 build(/* logText */ false);
+        AssemblyBuilderX64 build(/* logger */ nullptr, /* features= */ 0);
 
         build.ret();
         build.align(8192, AlignmentDataX64::Int3);
@@ -389,7 +391,7 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "AlignmentOverflow")
     }
 
     {
-        AssemblyBuilderX64 build(/* logText */ false);
+        AssemblyBuilderX64 build(/* logger */ nullptr, /* features= */ 0);
 
         for (int i = 0; i < 8192; i++)
             build.int3();
@@ -397,7 +399,7 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "AlignmentOverflow")
     }
 
     {
-        AssemblyBuilderX64 build(/* logText */ false);
+        AssemblyBuilderX64 build(/* logger */ nullptr, /* features= */ 0);
 
         build.ret();
         build.align(8192, AlignmentDataX64::Ud2);
@@ -614,6 +616,11 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "MiscInstructions")
     SINGLE_COMPARE(ud2(), 0x0f, 0x0b);
     SINGLE_COMPARE(bsr(eax, edx), 0x0f, 0xbd, 0xc2);
     SINGLE_COMPARE(bsf(eax, edx), 0x0f, 0xbc, 0xc2);
+    SINGLE_COMPARE(bts(eax, edx), 0x0f, 0xab, 0xd0);
+    SINGLE_COMPARE(bts(rax, rdx), 0x48, 0x0f, 0xab, 0xd0);
+    SINGLE_COMPARE(bts(r12d, r9d), 0x45, 0x0f, 0xab, 0xcc);
+    SINGLE_COMPARE(bts(dword[rcx + 8], edx), 0x0f, 0xab, 0x51, 0x08);
+    SINGLE_COMPARE(bts(qword[r12 + rax * 4 + 0x40], r10), 0x4d, 0x0f, 0xab, 0x54, 0x84, 0x40);
     SINGLE_COMPARE(bswap(eax), 0x0f, 0xc8);
     SINGLE_COMPARE(bswap(r12d), 0x41, 0x0f, 0xcc);
     SINGLE_COMPARE(bswap(rax), 0x48, 0x0f, 0xc8);
@@ -638,7 +645,9 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "LabelLea")
 
 TEST_CASE("LogTest")
 {
-    AssemblyBuilderX64 build(/* logText= */ true);
+    AssemblyOptions options;
+    LogBuilder logger(options);
+    AssemblyBuilderX64 build(/* logger= */ &logger, /* features= */ 0);
 
     build.push(r12);
     build.align(8);
@@ -735,7 +744,7 @@ TEST_CASE("LogTest")
  nop         word ptr[rax+rax] ; 9-byte nop
 )";
 
-    CHECK("\n" + build.text == expected);
+    CHECK("\n" + logger.text == expected);
 }
 
 TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "Constants")
@@ -782,7 +791,7 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "Constants")
 
 TEST_CASE("ConstantStorage")
 {
-    AssemblyBuilderX64 build(/* logText= */ false);
+    AssemblyBuilderX64 build(/* logger= */ nullptr, /* features= */ 0);
 
     for (int i = 0; i <= 3000; i++)
         build.vaddss(xmm0, xmm0, build.i32(i));
@@ -802,7 +811,7 @@ TEST_CASE("ConstantStorage")
 
 TEST_CASE("ConstantStorageDedup")
 {
-    AssemblyBuilderX64 build(/* logText= */ false);
+    AssemblyBuilderX64 build(/* logger= */ nullptr, /* features= */ 0);
 
     for (int i = 0; i <= 3000; i++)
         build.vaddss(xmm0, xmm0, build.f32(1.0f));
@@ -819,7 +828,7 @@ TEST_CASE("ConstantStorageDedup")
 
 TEST_CASE("ConstantCaching")
 {
-    AssemblyBuilderX64 build(/* logText= */ false);
+    AssemblyBuilderX64 build(/* logger= */ nullptr, /* features= */ 0);
 
     OperandX64 two = build.f64(2);
 

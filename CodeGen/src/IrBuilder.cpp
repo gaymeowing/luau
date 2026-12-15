@@ -3,6 +3,7 @@
 
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeAnalysis.h"
+#include "Luau/Common.h"
 #include "Luau/IrData.h"
 #include "Luau/IrUtils.h"
 
@@ -12,8 +13,8 @@
 
 #include <string.h>
 
-LUAU_FASTFLAG(LuauCodegenSetBlockEntryState3)
-LUAU_FASTFLAG(LuauCallFeedback)
+LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -22,10 +23,10 @@ namespace CodeGen
 
 constexpr unsigned kNoAssociatedBlockIndex = ~0u;
 
-IrBuilder::IrBuilder(const HostIrHooks& hostHooks)
+IrBuilder::IrBuilder(const HostIrHooks& hostHooks, const VmEnvironmentInfo& envInfo)
     : hostHooks(hostHooks)
-    , constantMap({IrConstKind::Tag, ~0ull})
 {
+    function.envInfo = envInfo;
 }
 
 static bool hasTypedParameters(const BytecodeTypeInfo& typeInfo)
@@ -41,11 +42,10 @@ static bool hasTypedParameters(const BytecodeTypeInfo& typeInfo)
 
 static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
 {
-    const BytecodeTypeInfo& typeInfo = FFlag::LuauCodegenSetBlockEntryState3 ? build.function.bcOriginalTypeInfo : build.function.bcTypeInfo;
+    const BytecodeTypeInfo& typeInfo = build.function.bcOriginalTypeInfo;
     CODEGEN_ASSERT(hasTypedParameters(typeInfo));
 
-    if (FFlag::LuauCodegenSetBlockEntryState3)
-        build.function.blockOp(entry).flags |= kBlockFlagEntryArgCheck;
+    build.function.blockOp(entry).flags |= kBlockFlagEntryArgCheck;
 
     for (size_t i = 0; i < typeInfo.argumentTypes.size(); i++)
     {
@@ -69,8 +69,7 @@ static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
 
             build.beginBlock(fallbackCheck);
 
-            if (FFlag::LuauCodegenSetBlockEntryState3)
-                build.function.blockOp(fallbackCheck).flags |= kBlockFlagEntryArgCheck;
+            build.function.blockOp(fallbackCheck).flags |= kBlockFlagEntryArgCheck;
         }
 
         switch (tag)
@@ -83,9 +82,6 @@ static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
             break;
         case LBC_TYPE_NUMBER:
             build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TNUMBER), build.vmExit(kVmExitEntryGuardPc));
-            break;
-        case LBC_TYPE_INTEGER:
-            build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TINTEGER), build.vmExit(kVmExitEntryGuardPc));
             break;
         case LBC_TYPE_STRING:
             build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TSTRING), build.vmExit(kVmExitEntryGuardPc));
@@ -108,6 +104,12 @@ static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
         case LBC_TYPE_BUFFER:
             build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TBUFFER), build.vmExit(kVmExitEntryGuardPc));
             break;
+        case LBC_TYPE_CLASS:
+            build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TCLASS), build.vmExit(kVmExitEntryGuardPc));
+            break;
+        case LBC_TYPE_OBJECT:
+            build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TOBJECT), build.vmExit(kVmExitEntryGuardPc));
+            break;
         default:
             if (tag >= LBC_TYPE_TAGGED_USERDATA_BASE && tag < LBC_TYPE_TAGGED_USERDATA_END)
             {
@@ -126,8 +128,7 @@ static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
 
             build.beginBlock(nextCheck);
 
-            if (FFlag::LuauCodegenSetBlockEntryState3)
-                build.function.blockOp(nextCheck).flags |= kBlockFlagEntryArgCheck;
+            build.function.blockOp(nextCheck).flags |= kBlockFlagEntryArgCheck;
         }
     }
 
@@ -236,6 +237,10 @@ void IrBuilder::buildFunctionIr(Proto* proto)
 
     // Now that all has been generated, compute use counts
     updateUseCounts(function);
+
+    // Check that no instructions with a result have been generated without a use
+    for (IrInst& inst : function.instructions)
+        CODEGEN_ASSERT(inst.useCount != 0 || !hasResult(inst.cmd));
 }
 
 void IrBuilder::rebuildBytecodeBasicBlocks(Proto* proto)
@@ -332,10 +337,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
     case LOP_CALL:
     case LOP_CALLFB:
         inst(IrCmd::INTERRUPT, constUint(i));
-        if (FFlag::LuauCallFeedback)
-            inst(IrCmd::SET_SAVEDPC, constUint(i + getOpLength(op)));
-        else
-            inst(IrCmd::SET_SAVEDPC, constUint(i + 1));
+        inst(IrCmd::SET_SAVEDPC, constUint(i + getOpLength(op)));
 
         inst(IrCmd::CALL, vmReg(LUAU_INSN_A(*pc)), constInt(LUAU_INSN_B(*pc) - 1), constInt(LUAU_INSN_C(*pc) - 1));
 
@@ -594,6 +596,8 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
             IrOp fallback = fallbackBlock(i);
 
             inst(IrCmd::INTERRUPT, constUint(i));
+            inst(IrCmd::CHECK_GC);
+
             loadAndCheckTag(vmReg(ra), LUA_TNIL, fallback);
 
             inst(IrCmd::FORGLOOP, vmReg(ra), constInt(aux), loopRepeat, loopExit);
@@ -640,16 +644,11 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
     case LOP_NAMECALLUDATA:
         if (translateInstNamecall(*this, pc, i))
         {
-            if (FFlag::LuauCallFeedback)
-            {
-                static const int namecall = getOpLength(static_cast<LuauOpcode>(LOP_NAMECALL));
-                int callOp = LUAU_INSN_OP(*(pc + namecall));
-                LUAU_ASSERT(callOp == LOP_CALL || callOp == LOP_CALLFB);
-                int call = getOpLength(static_cast<LuauOpcode>(callOp));
-                cmdSkipTarget = i + namecall + call;
-            }
-            else
-                cmdSkipTarget = i + 3;
+            static const int namecall = getOpLength(static_cast<LuauOpcode>(LOP_NAMECALL));
+            int callOp = LUAU_INSN_OP(*(pc + namecall));
+            LUAU_ASSERT(callOp == LOP_CALL || callOp == LOP_CALLFB);
+            int call = getOpLength(static_cast<LuauOpcode>(callOp));
+            cmdSkipTarget = i + namecall + call;
         }
         break;
     case LOP_PREPVARARGS:
@@ -671,14 +670,51 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         inst(IrCmd::FALLBACK_FORGPREP, constUint(i), vmReg(LUAU_INSN_A(*pc)), loopStart);
         break;
     }
-    // We do not support classes in NCG at the moment, so if we see a class
-    // operation then unconditionally exit to the VM.
-    case LOP_NEWCLASSMEMBER:
-        inst(IrCmd::JUMP, vmExit(i));
+    case LOP_NEWCLASS:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(IrCmd::FALLBACK_NEWCLASS, constUint(i), vmReg(LUAU_INSN_A(*pc)), LUAU_INSN_B(*pc) == 0xFF ? undef() : vmReg(LUAU_INSN_B(*pc)));
         break;
-    
+    case LOP_NEWCLASSMEMBER:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(IrCmd::FALLBACK_NEWCLASSMEMBER, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_C(*pc)));
+        break;
+    case LOP_GETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(
+            IrCmd::FALLBACK_GETPRIVATEFIELD,
+            constUint(i),
+            vmReg(LUAU_INSN_A(*pc)),
+            vmReg(LUAU_INSN_B(*pc)),
+            constUint(LUAU_INSN_AUX_NAMECALL(*(pc + 1)) != 0 ? 1 : 0)
+        );
+        break;
+    case LOP_SETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(IrCmd::FALLBACK_SETPRIVATEFIELD, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_B(*pc)));
+        break;
+
     case LOP_CMPPROTO:
         translateInstCmpProto(*this, pc, i);
+        break;
+
+    case LOP_FASTPCALL:
+        if (std::optional<IrOp> block = translateFastPcall(*this, pc, i))
+        {
+            handleFastcallFallback(*block, pc, i);
+        }
+        else
+        {
+            IrOp next = blockAtInst(i + getOpLength(op));
+            inst(IrCmd::JUMP, next);
+            beginBlock(next);
+        }
+        break;
+
+    case LOP_CONSTRUCT:
+        translateInstConstruct(*this, pc, i);
+        break;
+    case LOP_FINCONSTRUCT:
+        handleFastcallFallback(translateFinConstruct(*this, pc, i), pc, i);
         break;
 
     default:
@@ -723,6 +759,23 @@ void IrBuilder::beginBlock(IrOp block)
     target.sortkey = target.start;
 
     inTerminatedBlock = false;
+
+    if (FFlag::LuauCodegenRuntimeFeedback && target.counterSet != ~0u && !function.counterSets[target.counterSet].counters.empty())
+        inst(IrCmd::UPDATE_COUNTERS, constUint(target.counterSet));
+}
+
+IrCounterSet& IrBuilder::getBlockCounterSet(IrOp block)
+{
+    IrBlock& target = function.blockOp(block);
+    CODEGEN_ASSERT(target.start == ~0u && "block counters should only be reserved before building the block");
+
+    if (target.counterSet == ~0u)
+    {
+        target.counterSet = uint32_t(function.counterSets.size());
+        function.counterSets.emplace_back();
+    }
+
+    return function.counterSets[target.counterSet];
 }
 
 void IrBuilder::loadAndCheckTag(IrOp loc, uint8_t tag, IrOp fallback)
@@ -745,9 +798,19 @@ void IrBuilder::checkSafeEnv(int pcpos)
     inst(IrCmd::CHECK_SAFE_ENV, vmExit(pcpos));
 }
 
+IrCounterSet& IrBuilder::addUpdateCounters()
+{
+    uint32_t index = uint32_t(function.counterSets.size());
+    function.counterSets.emplace_back();
+
+    inst(IrCmd::UPDATE_COUNTERS, constUint(index));
+
+    return function.counterSets[index];
+}
+
 void IrBuilder::clone(std::vector<uint32_t> sourceIdxs, bool removeCurrentTerminator)
 {
-    DenseHashMap<uint32_t, uint32_t> instRedir{~0u};
+    DenseHashMap<uint32_t, uint32_t> instRedir;
 
     auto redirect = [&instRedir](IrOp& op)
     {
@@ -786,7 +849,8 @@ void IrBuilder::clone(std::vector<uint32_t> sourceIdxs, bool removeCurrentTermin
             IrInst clone = function.instructions[index];
 
             // Skip pseudo instructions to make clone more compact, but validate that they have no users
-            if (isPseudo(clone.cmd))
+            // Also keep instructions marking register liveness
+            if (isPseudo(clone.cmd) && (clone.cmd != IrCmd::MARK_DEAD && clone.cmd != IrCmd::MARK_USED))
             {
                 CODEGEN_ASSERT(clone.useCount == 0);
                 continue;

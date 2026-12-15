@@ -2,18 +2,17 @@
 
 #include "Luau/Error.h"
 
-#include "ClassFixture.h"
+#include "ExternTypeFixture.h"
 #include "Fixture.h"
 
+#include "ScopedFlags.h"
 #include "doctest.h"
 
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauTypeFunctionSupportsFrozen)
-LUAU_FASTFLAG(LuauTypeFunctionStructuredErrors)
-LUAU_FASTFLAG(LuauTypeFunctionSerializeArgNames)
-LUAU_FASTFLAG(LuauSubtypingMissingPropertiesAsNil)
+LUAU_DYNAMIC_FASTINT(LuauTypeFunctionSerdeIterationLimit)
+LUAU_FASTFLAG(LuauEZAddBuiltins)
 
 TEST_SUITE_BEGIN("UserDefinedTypeFunctionTests");
 
@@ -644,7 +643,86 @@ local function notok(idx: fail<number>): never return idx end
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK(
         toString(result.errors[0]) ==
-        R"('fail' type function errored at runtime: [string "fail"]:7: type.inner: cannot call inner method on non-negation type: `number` type)"
+        R"('fail' type function errored at runtime: fail:7: type.inner: cannot call inner method on non-negation type: `number` type)"
+    );
+}
+
+TEST_CASE_FIXTURE(ExternTypeFixture, "udtf_negation_type_mismatch")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function negate(ty)
+            return types.negationof(ty)
+        end
+
+        local a: negate<number> = 5
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(
+        toString(result.errors[0]) == "Expected this to be '~number', but got 'number'; \n"
+                                      "`number` cannot be `~number`"
+    );
+}
+
+TEST_CASE_FIXTURE(ExternTypeFixture, "udtf_negation_type_mismatch_in_union")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function negate(ty)
+            return types.negationof(ty)
+        end
+
+        local value: number | string
+        local a: negate<number> = value
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(
+        toString(result.errors[0]) == "Expected this to be '~number', but got 'number | string'; \n"
+                                      "`number` cannot be `~number`"
+    );
+}
+
+TEST_CASE_FIXTURE(ExternTypeFixture, "udtf_actual_negation_type_mismatch")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function negate(ty)
+            return types.negationof(ty)
+        end
+
+        local value: negate<number>
+        local a: number = value
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(
+        toString(result.errors[0]) == "Expected this to be 'number', but got '~number'; \n"
+                                      "`~number` cannot be `number`"
+    );
+}
+
+TEST_CASE_FIXTURE(ExternTypeFixture, "udtf_two_negations_type_mismatch")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function negate(ty)
+            return types.negationof(ty)
+        end
+
+        local value: negate<number>
+        local a: negate<string> = value
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(
+        toString(result.errors[0]) == "Expected this to be '~string', but got '~number'; \n"
+                                      "Expected the negated type to be a supertype of `string`, but got `number`"
     );
 }
 
@@ -719,8 +797,18 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_table_methods_work")
         local function ok(idx: gettable<>): never return idx end
     )");
 
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    TypeMismatch* tm = nullptr;
+    if (FFlag::LuauEZAddBuiltins)
+    {
+        tm = get<TypeMismatch>(result.errors[1]);
+        LUAU_REQUIRE_ERROR_COUNT(2, result);
+    }
+    else
+    {
+        tm = get<TypeMismatch>(result.errors[0]);
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+    }
+
     REQUIRE(tm);
     CHECK(toString(tm->givenType) == "{ [boolean]: string, number: string }");
 }
@@ -751,8 +839,18 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_metatable_methods_work")
         local function ok(idx: getmetatable<>): never return idx end
     )");
 
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    TypeMismatch* tm = nullptr;
+    if (FFlag::LuauEZAddBuiltins)
+    {
+        tm = get<TypeMismatch>(result.errors[2]);
+        LUAU_REQUIRE_ERROR_COUNT(3, result);
+    }
+    else
+    {
+        tm = get<TypeMismatch>(result.errors[0]);
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+    }
+
     REQUIRE(tm);
     CHECK(toString(tm->givenType) == "{boolean}");
 }
@@ -905,16 +1003,24 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_check_mutability")
         local function ok(idx: checkmut<>): never return idx end
     )");
 
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    TypeMismatch* tm = nullptr;
+    if (FFlag::LuauEZAddBuiltins)
+    {
+        LUAU_REQUIRE_ERROR_COUNT(2, result);
+        tm = get<TypeMismatch>(result.errors[1]);
+    }
+    else
+    {
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        tm = get<TypeMismatch>(result.errors[0]);
+    }
     REQUIRE(tm);
-    CHECK(toString(tm->givenType) == "{ @metatable {boolean}, {  } }");
+    CHECK(toString(tm->givenType) == "setmetatable<{  }, {boolean}>");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_copy_works")
 {
     ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
-
     CheckResult result = check(R"(
         type function getcopy()
             local indexer = {
@@ -937,10 +1043,19 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_copy_works")
         local function ok(idx: getcopy<>): never return idx end
     )");
 
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
+    TypeMismatch* tm = nullptr;
+    if (FFlag::LuauEZAddBuiltins)
+    {
+        LUAU_REQUIRE_ERROR_COUNT(2, result);
+        tm = get<TypeMismatch>(result.errors[1]);
+    }
+    else
+    {
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        tm = get<TypeMismatch>(result.errors[0]);
+    }
     REQUIRE(tm);
-    CHECK(toString(tm->givenType) == "{ @metatable { [number]: boolean, string: number }, {  } }");
+    CHECK(toString(tm->givenType) == "setmetatable<{  }, { [number]: boolean, string: number }>");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_simple_cyclic_serialization_works")
@@ -978,7 +1093,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_createtable_bad_metatable")
     UserDefinedTypeFunctionError* e = get<UserDefinedTypeFunctionError>(result.errors[0]);
     REQUIRE(e);
     CHECK(
-        e->message == "'badmetatable' type function errored at runtime: [string \"badmetatable\"]:3: types.newtable: expected to be given a table "
+        e->message == "'badmetatable' type function errored at runtime: badmetatable:3: types.newtable: expected to be given a table "
                       "type as a metatable, but got number instead"
     );
 }
@@ -1030,7 +1145,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_user_error_is_reported")
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     UserDefinedTypeFunctionError* e = get<UserDefinedTypeFunctionError>(result.errors[0]);
     REQUIRE(e);
-    CHECK(e->message == "'errors_if_string' type function errored at runtime: [string \"errors_if_string\"]:5: We are in a math class! not english");
+    CHECK(e->message == "'errors_if_string' type function errored at runtime: errors_if_string:5: We are in a math class! not english");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_type_overrides_call_metamethod")
@@ -1048,7 +1163,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_type_overrides_call_metamethod")
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     UserDefinedTypeFunctionError* e = get<UserDefinedTypeFunctionError>(result.errors[0]);
     REQUIRE(e);
-    CHECK(e->message == "'hello' type function errored at runtime: [string \"hello\"]:3: userdata");
+    CHECK(e->message == "'hello' type function errored at runtime: hello:3: userdata");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_type_overrides_eq_metamethod")
@@ -1091,7 +1206,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_function_type_cant_call_get_props")
     UserDefinedTypeFunctionError* e = get<UserDefinedTypeFunctionError>(result.errors[0]);
     REQUIRE(e);
     CHECK(
-        e->message == "'hello' type function errored at runtime: [string \"hello\"]:3: type.properties: expected self to be either a table or class, "
+        e->message == "'hello' type function errored at runtime: hello:3: type.properties: expected self to be either a table or class, "
                       "but got function instead"
     );
 }
@@ -1121,7 +1236,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_each_other_2")
     ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
-        type function first(arg)
+        type function first(arg: string)
             return arg
         end
         type function second(arg)
@@ -1165,7 +1280,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_each_other_3")
 
     LUAU_REQUIRE_ERROR_COUNT(3, result);
     CHECK(toString(result.errors[0]) == R"(Unknown global 'fourth'; consider assigning to it first)");
-    CHECK(toString(result.errors[1]) == R"('third' type function errored at runtime: [string "first"]:4: attempt to call a nil value)");
+    CHECK(toString(result.errors[1]) == R"('third' type function errored at runtime: first:4: attempt to call a nil value)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_each_other_unordered")
@@ -1186,33 +1301,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_each_other_unordered")
     TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
     REQUIRE(tm);
     CHECK(toString(tm->givenType) == "\"hi\"");
-}
-
-TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_no_shared_state")
-{
-    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
-
-    CheckResult result = check(R"(
-        type function foo()
-            if not glob then
-                glob = 'a'
-            else
-                glob ..= 'b'
-            end
-
-            return glob
-        end
-        type function bar(prefix)
-            return types.singleton(prefix:value() .. foo())
-        end
-        local function ok1(idx: bar<'x'>): nil return idx end
-        local function ok2(idx: bar<'y'>): nil return idx end
-    )");
-
-    // We are only checking first errors, others are mostly duplicates
-    LUAU_REQUIRE_ERROR_COUNT(5, result);
-    CHECK(toString(result.errors[0]) == R"(Unknown global 'glob'; consider assigning to it first)");
-    CHECK(toString(result.errors[1]) == R"('bar' type function errored at runtime: [string "foo"]:4: attempt to modify a readonly table)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_math_reset")
@@ -1276,10 +1364,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_calling_illegal_global")
     // We are only checking first errors, others are mostly duplicates
     LUAU_REQUIRE_ERROR_COUNT(3, result);
     CHECK(toString(result.errors[0]) == R"(Unknown global 'gcinfo'; consider assigning to it first)");
-    CHECK(
-        toString(result.errors[1]) ==
-        R"('illegal' type function errored at runtime: [string "illegal"]:3: this function is not supported in type functions)"
-    );
+    CHECK(toString(result.errors[1]) == R"('illegal' type function errored at runtime: illegal:3: this function is not supported in type functions)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_recursion_and_gc")
@@ -1383,7 +1468,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_type_methods_on_types")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: [string "test"]:3: attempt to call a nil value)");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "no_types_functions_on_type")
@@ -1398,7 +1483,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_types_functions_on_type")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: [string "test"]:3: attempt to call a nil value)");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "no_metatable_writes")
@@ -1415,7 +1500,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_metatable_writes")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: [string "test"]:4: attempt to index nil with 'is')");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:4: attempt to index nil with 'is')");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "no_eq_field")
@@ -1430,7 +1515,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "no_eq_field")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: [string "test"]:3: attempt to call a nil value)");
+    CHECK(toString(result.errors[0]) == R"('test' type function errored at runtime: test:3: attempt to call a nil value)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "tag_field")
@@ -1479,7 +1564,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "metatable_serialization")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK(toString(result.errors[0]) == R"(Expected this to be 'number', but got '{ @metatable { ma: boolean }, { a: number } }')");
+    CHECK(toString(result.errors[0]) == R"(Expected this to be 'number', but got 'setmetatable<{ a: number }, { ma: boolean }>')");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "nonstrict_mode")
@@ -1543,6 +1628,7 @@ local function test()
 end
 local a = test()
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 
     CHECK(toString(requireType("a")) == R"("hi")");
@@ -1577,6 +1663,111 @@ local b: Test.concat<'third', 'fourth'>
     LUAU_REQUIRE_NO_ERRORS(bResult);
 
     CHECK(toString(requireType("b")) == R"("thirdfourth")");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "explicit_export_zero_arg")
+{
+    if (FFlag::DebugLuauForceOldSolver)
+        return;
+
+    fileResolver.source["game/A"] = R"(
+        export type function foo()
+            return types.number
+        end
+        return nil
+    )";
+
+    CheckResult aResult = getFrontend().check("game/A");
+    LUAU_REQUIRE_NO_ERRORS(aResult);
+
+    CheckResult bResult = check(R"(
+        local udtfs = require(game.A);
+        local x: udtfs.foo<> = 5
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(bResult);
+    CHECK(toString(requireType("x")) == "number");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "generic_type_function_property_access_across_modules")
+{
+    ScopedFastFlag solverV2{FFlag::DebugLuauForceOldSolver, false};
+
+    fileResolver.source["game/A"] = R"(
+        --!strict
+        export type SerdesNode<T> = {
+            _T: T,
+        }
+
+        type function GetTypeFromTypeNode(Node: type)
+            return Node:readproperty(types.singleton("_T"))
+        end
+
+        export type Lib = {
+            read Serialize: <T>(Node: T, Data: GetTypeFromTypeNode<T>) -> buffer,
+            read Deserialize: <T>(Node: SerdesNode<T>, Buffer: buffer) -> T,
+
+            read Test: SerdesNode<boolean>
+        }
+
+        const Lib: Lib = nil :: any
+
+        const Type = Lib.Test
+
+        const Result = Lib.Serialize(Type, true)
+        const Data = Lib.Deserialize(Type, Result)
+
+        return Lib
+    )";
+
+    CheckResult aResult = getFrontend().check("game/A");
+    LUAU_REQUIRE_NO_ERRORS(aResult);
+
+    CheckResult bResult = check(R"(
+        --!strict
+        const Lib = require(game.A)
+
+        const Type = Lib.Test
+
+        const Result = Lib.Serialize(Type, true)
+        const Data = Lib.Deserialize(Type, Result)
+    )");
+    LUAU_REQUIRE_NO_ERRORS(bResult);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "generic_type_function_property_access_across_modules_2")
+{
+    ScopedFastFlag solverV2{FFlag::DebugLuauForceOldSolver, false};
+
+    fileResolver.source["game/A"] = R"(
+        --!strict
+
+        const Example = {}
+
+        type function notUnion(ty: type)
+            assert(not ty:is("union"))
+            return ty
+        end
+
+        function Example.Set<T>(self: Example, something: notUnion<T>)
+        end
+
+        type Example = typeof(Example)
+
+
+        return Example
+    )";
+
+    CheckResult aResult = getFrontend().check("game/A");
+    LUAU_REQUIRE_NO_ERRORS(aResult);
+
+    CheckResult bResult = check(R"(
+        --!strict
+        const module = require(game.A)
+
+        module:Set<<number>>(4)
+    )");
+    LUAU_REQUIRE_NO_ERRORS(bResult);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "print_to_error")
@@ -1614,7 +1805,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "print_to_error_plus_error")
     LUAU_REQUIRE_ERROR_COUNT(3, result);
     CHECK(toString(result.errors[0]) == R"(Where does this go)");
     CHECK(toString(result.errors[1]) == R"(string)");
-    CHECK(toString(result.errors[2]) == R"('t0' type function errored at runtime: [string "t0"]:5: test)");
+    CHECK(toString(result.errors[2]) == R"('t0' type function errored at runtime: t0:5: test)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "print_to_error_plus_no_result")
@@ -1960,8 +2151,7 @@ local function ok(idx: get<>): false return idx end
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK(
-        toString(result.errors[0]) ==
-        R"('get' type function errored at runtime: [string "get"]:4: types.newfunction: generic type cannot follow a generic pack)"
+        toString(result.errors[0]) == R"('get' type function errored at runtime: get:4: types.newfunction: generic type cannot follow a generic pack)"
     );
 }
 
@@ -2567,7 +2757,7 @@ local function ok(idx: get<>): number return idx end
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(2, result);
-    CHECK(toString(result.errors[0]) == R"('get' type function errored at runtime: [string "get"]:5: not enough arguments to call)");
+    CHECK(toString(result.errors[0]) == R"('get' type function errored at runtime: get:5: not enough arguments to call)");
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "type_alias_can_call_packs")
@@ -2607,7 +2797,7 @@ local function ok(idx: get<>): number return idx end
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK(
         toString(result.errors[0]) ==
-        R"('get' type function errored at runtime: [string "get"]:5: failed to reduce type function with: Type function instance setmetatable<number, string> is uninhabited)"
+        R"('get' type function errored at runtime: get:5: failed to reduce type function with: Type function instance setmetatable<number, string> is uninhabited)"
     );
 }
 
@@ -2831,7 +3021,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "externs_are_extern")
 TEST_CASE_FIXTURE(BuiltinsFixture, "type_functions_cannot_try_to_mutate_type_aliases")
 {
     ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag frozen{FFlag::LuauTypeFunctionSupportsFrozen, true};
+
     CheckResult result = check(R"(
         type myType = {}
 
@@ -2845,8 +3035,9 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_functions_cannot_try_to_mutate_type_ali
     LUAU_REQUIRE_ERROR_COUNT(2, result);
     CHECK(
         toString(result.errors[0]) ==
-        R"('create_table_with_key' type function errored at runtime: [string "create_table_with_key"]:5: type.setproperty: cannot be called to mutate a frozen type, use `types.copy` to make a copy)"
+        R"('create_table_with_key' type function errored at runtime: create_table_with_key:5: type.setproperty: cannot be called to mutate a frozen type, use `types.copy` to make a copy)"
     );
+
     auto err = get<TypeMismatch>(result.errors[1]);
     REQUIRE(err);
     CHECK_EQ("{ key: string }", toString(err->givenType));
@@ -2856,7 +3047,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_functions_cannot_try_to_mutate_type_ali
 TEST_CASE_FIXTURE(BuiltinsFixture, "type_functions_can_mutate_cloned_type_aliases")
 {
     ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag frozen{FFlag::LuauTypeFunctionSupportsFrozen, true};
 
     CheckResult result = check(R"(
         type myType = { woof: string }
@@ -2875,7 +3065,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "type_functions_can_mutate_cloned_type_aliase
 TEST_CASE_FIXTURE(BuiltinsFixture, "oss2164_table_subtyping_bug")
 {
     ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag fix{FFlag::LuauSubtypingMissingPropertiesAsNil, true};
 
     CheckResult results = check(R"(
         export type function tblpartial(tbl: type)
@@ -2915,7 +3104,6 @@ local x: many<number, any, any, any, any, any, any, any, any, any, any, any, any
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_unsupported_type_function_application_error")
 {
     ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag structuredErrors{FFlag::LuauTypeFunctionStructuredErrors, true};
 
     CheckResult result = check(R"(
 local function f<D, L>(data: D & {}, index: L | "Test"): index<D, L>
@@ -2933,7 +3121,6 @@ type function test(t: type) return t end
 TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_identity_preserves_parameter_names")
 {
     ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
-    ScopedFastFlag serializeArgNames{FFlag::LuauTypeFunctionSerializeArgNames, true};
 
     CheckResult result = check(R"(
 type function identity(t)
@@ -2959,6 +3146,564 @@ type bar = identity<foo>
 
     REQUIRE(ftv->argNames[1].has_value());
     CHECK(ftv->argNames[1]->name == "bar");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_serialize_iteration_limit_null_deref")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+    ScopedFastInt luauTypeFunctionSerdeIterationLimit{DFInt::LuauTypeFunctionSerdeIterationLimit, 10};
+
+    CheckResult result = check(R"(
+        type function pass(arg)
+            return arg
+        end
+
+        type Complex = {
+            a: number,
+            b: string,
+            c: boolean,
+            d: nil,
+            e: buffer,
+            f: thread,
+            g: (number, string) -> (boolean, nil),
+        }
+
+        local function ok(idx: pass<Complex>): Complex return idx end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK("Complexity limit reached when passing a type to a type function" == toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_type_alias_call_serialize_null_deref")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+    ScopedFastInt luauTypeFunctionSerdeIterationLimit{DFInt::LuauTypeFunctionSerdeIterationLimit, 10};
+
+    CheckResult result = check(R"(
+        type Big<T> = {
+            a: T,
+            b: string,
+            c: boolean,
+            d: nil,
+            e: buffer,
+            f: thread,
+            g: (T, string) -> (boolean, nil),
+        }
+
+        type function apply(arg)
+            return Big(arg)
+        end
+
+        local function ok(idx: apply<number>): Big<number> return idx end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK(
+        "'apply' type function errored at runtime: apply:13: Complexity limit reached when passing a type to a type alias" ==
+        toString(result.errors[0])
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_env_alias_serialize_null_deref")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+    ScopedFastInt luauTypeFunctionSerdeIterationLimit{DFInt::LuauTypeFunctionSerdeIterationLimit, 10};
+
+    CheckResult result = check(R"(
+        type Alias = {
+            a: number,
+            b: string,
+            c: boolean,
+            d: nil,
+            e: buffer,
+            f: thread,
+            g: (number, string) -> (boolean, nil),
+        }
+
+        type function use_alias()
+            return Alias
+        end
+
+        local function ok(idx: use_alias<>): Alias return idx end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK("'use_alias' type function: returned a non-type value" == toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_deep_copy_iteration_limit_null_deref")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+    ScopedFastInt serdeLimit{DFInt::LuauTypeFunctionSerdeIterationLimit, 10};
+
+    CheckResult result = check(R"(
+        type function copy_complex(arg)
+            local t = types.newtable()
+            t:setproperty(types.singleton("a"), types.number)
+            t:setproperty(types.singleton("b"), types.string)
+            t:setproperty(types.singleton("c"), types.boolean)
+            t:setproperty(types.singleton("d"), types.buffer)
+            t:setproperty(types.singleton("e"), types.thread)
+            t:setproperty(types.singleton("f"), types.newtable())
+            t:setproperty(types.singleton("g"), types.newfunction())
+            local c = types.copy(t)
+            return c
+        end
+
+        local function ok(idx: copy_complex<number>): number return idx end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK(
+        "'copy_complex' type function errored at runtime: copy_complex:11: types.copy: complexity limit reached during type copy" ==
+        toString(result.errors[0])
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_areequal_stack_overflow_on_deep_types")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function deep_eq()
+            local depth = 200
+            local function build()
+                local t = types.newtable()
+                for i = 1, depth do
+                    local outer = types.newtable()
+                    outer:setproperty(types.singleton("x"), t)
+                    t = outer
+                end
+                return t
+            end
+            local a = build()
+            local b = build()
+            if a == b then
+                return types.boolean
+            end
+            return types.string
+        end
+
+        local x: deep_eq<> = true
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK("'deep_eq' type function errored at runtime: Internal recursion counter limit exceeded in areEqual" == toString(result.errors[0]));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_setmetatable_wrong_error_tag")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function foo()
+            local t = types.newtable()
+            t:setmetatable(types.number)
+            return t
+        end
+
+        local x: foo<> = nil
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK(
+        "'foo' type function errored at runtime: foo:4: type.setmetatable: expected the argument to be a table, but got number "
+        "instead" == toString(result.errors[0])
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "udtf_setgenerics_wrong_argcount_check")
+{
+    ScopedFastFlag newSolver{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        type function extra_arg()
+            local f = types.newfunction()
+            local g = types.generic("T")
+            f:setgenerics({g}, "extra")
+            return f
+        end
+
+        local x: extra_arg<> = nil
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(3, result);
+    CHECK("Argument count mismatch. Function expects 1 to 2 arguments, but 3 are specified" == toString(result.errors[0]));
+    CHECK(
+        "'extra_arg' type function errored at runtime: extra_arg:5: type.setgenerics: expected 2 arguments, but got 3" == toString(result.errors[1])
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function checksubtype(a, b)
+            if not a:issubtypeof(b) then
+                error("Not a subtype!")
+            end
+            return a
+        end
+
+        local x: checksubtype<nil, nil>                          -- T
+        local y: checksubtype<nil, string?>                      -- T
+        local z: checksubtype<"Hello", string>                   -- T
+        local x1: checksubtype<add<number, number>, number | vector> -- T
+        local w: checksubtype<string | vector | number, number>  -- F
+        local a: checksubtype<boolean, number>                   -- F
+        local b: checksubtype<false, nil>                        -- F
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(3, results);
+
+    CHECK(get<UserDefinedTypeFunctionError>(results.errors[0]));
+    CHECK(get<UserDefinedTypeFunctionError>(results.errors[1]));
+    CHECK(get<UserDefinedTypeFunctionError>(results.errors[2]));
+
+    CHECK_EQ(results.errors[0].location.begin.line, 12);
+    CHECK_EQ(results.errors[1].location.begin.line, 13);
+    CHECK_EQ(results.errors[2].location.begin.line, 14);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_top_and_bottom")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        local a: issub<never, number>
+        local b: issub<never, string>
+        local c: issub<never, never>
+        local d: issub<number, unknown>
+        local e: issub<string, unknown>
+        local f: issub<unknown, unknown>
+        local g: issub<never, unknown>
+        local h: issub<unknown, number>
+        local i: issub<number, never>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "true");
+    CHECK(toString(requireType("b")) == "true");
+    CHECK(toString(requireType("c")) == "true");
+    CHECK(toString(requireType("d")) == "true");
+    CHECK(toString(requireType("e")) == "true");
+    CHECK(toString(requireType("f")) == "true");
+    CHECK(toString(requireType("g")) == "true");
+    CHECK(toString(requireType("h")) == "false");
+    CHECK(toString(requireType("i")) == "false");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_any")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        local a: issub<any, number>
+        local b: issub<number, any>
+        local c: issub<any, any>
+        -- This is a special case: any <: unknown
+        local d: issub<any, unknown>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "false");
+    CHECK(toString(requireType("b")) == "true");
+    CHECK(toString(requireType("c")) == "true");
+    CHECK(toString(requireType("d")) == "true");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_table_structural")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        type Wide = { a: number, b: string }
+        type Narrow = { a: number }
+        type Different = { a: string }
+        type TablesSubtypeInvariantly = { a: string | number }
+        type ReadNum1 = { read a: number }
+        type ReadNumOrStr = { read a: number | string }
+
+        local a: issub<Wide, Narrow>
+        local b: issub<Narrow, Wide>
+        local c: issub<Wide, Wide>
+        local d: issub<Wide, Different>
+        local e: issub<Narrow, TablesSubtypeInvariantly>
+        local f: issub<ReadNum1, ReadNumOrStr>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "true");
+    CHECK(toString(requireType("b")) == "false");
+    CHECK(toString(requireType("c")) == "true");
+    CHECK(toString(requireType("d")) == "false");
+    CHECK(toString(requireType("e")) == "false");
+    CHECK(toString(requireType("f")) == "true");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_function")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        type F1 = (number) -> string
+        type F2 = (number) -> string
+        type F3 = (unknown) -> string
+        type F4 = (number) -> unknown
+
+        local a: issub<F1, F2>
+        local b: issub<F3, F1>
+        local c: issub<F1, F3>
+        local d: issub<F1, F4>
+        local e: issub<F4, F1>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "true");
+    CHECK(toString(requireType("b")) == "true");
+    CHECK(toString(requireType("c")) == "false");
+    CHECK(toString(requireType("d")) == "true");
+    CHECK(toString(requireType("e")) == "false");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_union")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        local a: issub<number, number | string>
+        local b: issub<number | string, number | string | boolean>
+        local c: issub<number | string, number>
+        local d: issub<number | string, number | string>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "true");
+    CHECK(toString(requireType("b")) == "true");
+    CHECK(toString(requireType("c")) == "false");
+    CHECK(toString(requireType("d")) == "true");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_intersection")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        type A = { a: number }
+        type B = { b: string }
+
+        local a: issub<A & B, A>
+        local b: issub<A & B, B>
+        local c: issub<A, A & B>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "true");
+    CHECK(toString(requireType("b")) == "true");
+    CHECK(toString(requireType("c")) == "false");
+}
+
+TEST_CASE_FIXTURE(ExternTypeFixture, "issubtypeof_extern_type_hierarchy")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        local a: issub<ChildClass, BaseClass>
+        local b: issub<BaseClass, ChildClass>
+        local c: issub<BaseClass, BaseClass>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "true");
+    CHECK(toString(requireType("b")) == "false");
+    CHECK(toString(requireType("c")) == "true");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "issubtypeof_table_indexer")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function issub(a, b)
+            return types.singleton(a:issubtypeof(b))
+        end
+
+        type Arr = { [number]: string }
+        type Map = { [string]: number }
+        type NumStrArray = { [number]: string | number }
+        type ReadArr = { read [number]: string }
+        type ReadNumStrArray = { read [number]: string | number }
+
+        local a: issub<Arr, Map>
+        local b: issub<{ [number]: string }, NumStrArray>
+        local c: issub<ReadArr, ReadNumStrArray>
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(results);
+
+    CHECK(toString(requireType("a")) == "false");
+    CHECK(toString(requireType("b")) == "false");
+    CHECK(toString(requireType("c")) == "true");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "types_singleton_error_message")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type alias = {}
+        type function meow()
+            return types.singleton(alias :: any)
+        end
+
+        type test = meow<>
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, results);
+    CHECK_EQ(toString(results.errors[0]), "'meow' type function errored at runtime: meow:4: types.singleton: can't create a singleton from a type");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "type_tostring")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult results = check(R"(
+        type function foo(ty)
+            error(tostring(ty))
+        end
+
+        type T<U> = {
+            read absoluteHina: true,
+            [number]: string,
+            t: T<U>
+        }
+
+        local x: foo<T<vector>>
+    )");
+    LUAU_REQUIRE_ERROR_COUNT(1, results);
+
+    CHECK_EQ(
+        toString(results.errors[0]),
+        "'foo' type function errored at runtime: foo:3: { [number]: string, read absoluteHina: true, t: t1 }"
+        " where t1 = { [number]: string, read absoluteHina: true, t: t1 }"
+    );
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "error_handling_pcall")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        type function foo(ty: type)
+            if ty:is("nil") then
+                return ty
+            else
+                error('oh no')
+            end
+        end
+
+        type function bar(ty)
+            assert(not pcall(foo, ty))
+            assert(not xpcall(foo, function(e) return e end, ty))
+            return types.unionof(ty, types.singleton(nil))
+        end
+
+        local x: bar<number> = 5
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "cross_type_function_type_check")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        type function foo(x: number)
+            return x + 2
+        end
+
+        type function bar(ty: type)
+            return if foo(ty.tag) == 1 then types.any else types.boolean
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    CHECK(toString(result.errors[0]).find("Expected this to be 'number', but got") == 0);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "non_string_error_value")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        type function foo()
+            error({})
+        end
+
+        local x: foo<> = 5
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    CHECK_EQ(toString(result.errors[0]), "'foo' type function errored at runtime: raised an error of type table");
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "error_when_serializing_environment_but_not_arguments")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        local a: any
+        type Foobar = typeof(assert(a))
+
+        type function oopsie()
+            local _ = Foobar
+            return types.unionof(types.number, types.string)
+        end
+
+        type Hmm = oopsie<>
+    )");
+
+    // TODO: This probably *should* error, as we cannot include `Foobar` as
+    // part of the environment as an unserializable type (error).
+    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_SUITE_END();

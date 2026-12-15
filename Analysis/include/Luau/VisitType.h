@@ -3,13 +3,16 @@
 
 #include <unordered_set>
 
+#include "Luau/Ast.h"
 #include "Luau/DenseHash.h"
 #include "Luau/RecursionCounter.h"
 #include "Luau/TypePack.h"
 #include "Luau/Type.h"
+#include "Luau/Variant.h"
 #include "Type.h"
 
 LUAU_FASTINT(LuauVisitRecursionLimit)
+LUAU_FASTFLAG(LuauReduceTypeFunctionToSyntheticError)
 
 namespace Luau
 {
@@ -257,12 +260,25 @@ struct GenericTypeVisitor
 
                 traverse(ftv->lowerBound);
                 traverse(ftv->upperBound);
+
+                if (ftv->primitiveType)
+                    traverse(*ftv->primitiveType);
             }
         }
         else if (auto gtv = get<GenericType>(ty))
             visit(ty, *gtv);
         else if (auto etv = get<ErrorType>(ty))
-            visit(ty, *etv);
+        {
+            if (FFlag::LuauReduceTypeFunctionToSyntheticError)
+            {
+                if (visit(ty, *etv) && etv->synthetic)
+                    traverse(*etv->synthetic);
+            }
+            else
+            {
+                visit(ty, *etv);
+            }
+        }
         else if (auto ptv = get<PrimitiveType>(ty))
             visit(ty, *ptv);
         else if (auto ftv = get<FunctionType>(ty))
@@ -344,6 +360,25 @@ struct GenericTypeVisitor
                 {
                     traverse(etv->indexer->indexType);
                     traverse(etv->indexer->indexResultType);
+                }
+
+                if (FFlag::DebugLuauUserDefinedClasses && etv->relation)
+                {
+                    Luau::visit(
+                        overloaded{
+                            [&](const Obj& obj)
+                            {
+                                traverse(obj.ty);
+                            },
+                            [&](const Klass& klass)
+                            {
+                                traverse(klass.ty);
+                            }
+                        },
+                        *etv->relation
+                    );
+                    for (const auto& [_, ty] : etv->privateProps)
+                        traverse(ty);
                 }
             }
         }
@@ -522,7 +557,7 @@ struct TypeVisitor : GenericTypeVisitor<std::unordered_set<void*>>
 struct TypeOnceVisitor : GenericTypeVisitor<DenseHashSet<void*>>
 {
     explicit TypeOnceVisitor(const std::string visitorName, bool skipBoundTypes)
-        : GenericTypeVisitor{visitorName, DenseHashSet<void*>{nullptr}, skipBoundTypes}
+        : GenericTypeVisitor{visitorName, DenseHashSet<void*>{}, skipBoundTypes}
     {
     }
 };

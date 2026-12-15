@@ -3,10 +3,12 @@
 
 #include "Luau/Ast.h" // Used for some of the enumerations
 #include "Luau/DenseHash.h"
+#include "Luau/IterativeTypeVisitor.h"
 #include "Luau/NotNull.h"
 #include "Luau/Variant.h"
 #include "Luau/TypeFwd.h"
 #include "Luau/TypeIds.h"
+#include "Luau/VisitType.h"
 
 #include <string>
 #include <memory>
@@ -50,9 +52,9 @@ struct GeneralizationConstraint
     TypeId generalizedType;
     TypeId sourceType;
 
-    std::vector<TypeId> interiorTypes;
-    bool hasDeprecatedAttribute = false;
-    AstAttr::DeprecatedInfo deprecatedInfo;
+    /// Potentially null pointer to a deprecated attribute. Used to attach
+    /// deprecation info to the generalized function type.
+    AstAttr* maybeDeprecatedAttr;
 
     /// If true, never introduce generics.  Always replace free types by their
     /// bounds or unknown. Presently used only to generalize the whole module.
@@ -102,6 +104,8 @@ struct FunctionCallConstraint
     std::vector<TypeId> typeArguments;
     std::vector<TypePackId> typePackArguments;
 
+    DenseHashMap<const AstExpr*, TypeId>* astTypes = nullptr;
+
     // When we dispatch this constraint, we update the key at this map to record
     // the overload that we selected.
     DenseHashMap<const AstNode*, TypeId>* astOverloadResolvedTypes = nullptr;
@@ -123,30 +127,6 @@ struct FunctionCheckConstraint
     NotNull<DenseHashMap<const AstExpr*, TypeId>> astExpectedTypes;
 };
 
-// prim FreeType ExpectedType PrimitiveType
-//
-// FreeType is bounded below by the singleton type and above by PrimitiveType
-// initially. When this constraint is resolved, it will check that the bounds
-// of the free type are well-formed by subtyping.
-//
-// If they are not well-formed, then FreeType is replaced by its lower bound
-//
-// If they are well-formed and ExpectedType is potentially a singleton (an
-// actual singleton or a union that contains a singleton),
-// then FreeType is replaced by its lower bound
-//
-// else FreeType is replaced by PrimitiveType
-struct PrimitiveTypeConstraint
-{
-    TypeId freeType;
-
-    // potentially gets used to force the lower bound?
-    std::optional<TypeId> expectedType;
-
-    // the primitive type to check against
-    TypeId primitiveType;
-};
-
 // result ~ hasProp type "prop_name"
 //
 // If the subject is a table, bind the result to the named prop.  If the table
@@ -163,7 +143,6 @@ struct HasPropConstraint
     TypeId resultType;
     TypeId subjectType;
     std::string prop;
-    ValueContext context;
 
     // We want to track if this `HasPropConstraint` comes from a conditional.
     // If it does, we're going to change the behavior of property look-up a bit.
@@ -191,6 +170,10 @@ struct HasPropConstraint
     // compute the type boolean for the success property of the table literal.
     // This causes type checking to fail.
     bool suppressSimplification = false;
+
+    // Is this for an access to a private field of a user defined class?
+    // If this is true, subjectType may be bound to the top object type if it is free
+    bool privateField = false;
 };
 
 // resultType ~ hasIndexer subjectType indexType
@@ -230,6 +213,11 @@ struct AssignPropConstraint
     // not it should in turn decrement the prop count when this constraint is
     // dispatched.
     bool decrementPropCount = false;
+
+    // Is this for an access to a private field of a user defined class?
+    // Used to propagate the type of the private field to lhsType
+    // lhsType may be bound to the top object type if this is free
+    bool privateField = false;
 };
 
 struct AssignIndexConstraint
@@ -323,7 +311,6 @@ using ConstraintV = Variant<
     TypeAliasExpansionConstraint,
     FunctionCallConstraint,
     FunctionCheckConstraint,
-    PrimitiveTypeConstraint,
     HasPropConstraint,
     HasIndexerConstraint,
     AssignPropConstraint,
@@ -340,6 +327,7 @@ using ConstraintV = Variant<
 struct Constraint
 {
     Constraint(NotNull<Scope> scope, const Location& location, ConstraintV&& c);
+    Constraint(NotNull<Scope> scope, const Location& location, ConstraintV&& c, std::shared_ptr<ModuleName> moduleName);
 
     Constraint(const Constraint&) = delete;
     Constraint& operator=(const Constraint&) = delete;
@@ -347,16 +335,12 @@ struct Constraint
     NotNull<Scope> scope;
     Location location;
     ConstraintV c;
-
-    std::vector<NotNull<Constraint>> dependencies;
-
-    TypeIds DEPRECATED_getMaybeMutatedFreeTypes() const;
+    std::shared_ptr<ModuleName> moduleName;
 
     /**
      * Return the types and type packs that may be mutated by this constraint.
-     * Currently we do not do anything with type packs.
      */
-    std::pair<TypeIds, TypePackIds> getMaybeMutatedTypes() const;
+    std::pair<TypeIds, TypePackIds> getMaybeMutatedTypesIn(NotNull<TypeArena> currentArena) const;
 };
 
 using ConstraintPtr = std::unique_ptr<Constraint>;
@@ -380,5 +364,31 @@ const T* get(const Constraint& c)
 {
     return getMutable<T>(asMutable(c));
 }
+
+struct ReferenceCountInitializer : IterativeTypeVisitor
+{
+    NotNull<TypeArena> currentArena;
+    NotNull<TypeIds> mutatedTypes;
+    NotNull<TypePackIds> mutatedTypePacks;
+
+    explicit ReferenceCountInitializer(NotNull<TypeArena> currentArena, NotNull<TypeIds> mutatedTypes, NotNull<TypePackIds> mutatedTypePacks);
+
+    bool visit(TypeId ty) override;
+
+    bool visit(TypeId ty, const FreeType&) override;
+
+    bool visit(TypeId ty, const BlockedType&) override;
+
+    bool visit(TypeId ty, const PendingExpansionType&) override;
+
+    bool visit(TypeId ty, const TableType& tt) override;
+
+    bool visit(TypeId ty, const ExternType&) override;
+
+    bool visit(TypeId, const TypeFunctionInstanceType& tfit) override;
+
+    bool visit(TypePackId tp, const BlockedTypePack&) override;
+    bool visit(TypePackId tp, const FreeTypePack&) override;
+};
 
 } // namespace Luau

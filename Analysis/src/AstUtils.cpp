@@ -1,78 +1,43 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 
+#include "Luau/AstUtils.h"
 #include "Luau/Ast.h"
 #include "Luau/Type.h"
 
 namespace Luau
 {
 
-struct AstExprTableFinder : AstVisitor
+std::optional<TypeGuard> matchTypeGuard(AstExprBinary::Op op, AstExpr* left, AstExpr* right)
 {
-    NotNull<DenseHashSet<TypeId>> result;
-    NotNull<const DenseHashMap<const AstExpr*, TypeId>> astTypes;
+    if (op != AstExprBinary::CompareEq && op != AstExprBinary::CompareNe)
+        return std::nullopt;
 
-    explicit AstExprTableFinder(NotNull<DenseHashSet<TypeId>> result, NotNull<const DenseHashMap<const AstExpr*, TypeId>> astTypes)
-        : result(result)
-        , astTypes(astTypes)
-    {
-    }
+    if (right->is<AstExprCall>())
+        std::swap(left, right);
 
-    bool visit(AstExpr* expr) override
-    {
-        return false;
-    }
+    if (!right->is<AstExprConstantString>())
+        return std::nullopt;
 
-    bool visit(AstExprTable* tbl) override
-    {
-        const TypeId* ty = astTypes->find(tbl);
-        LUAU_ASSERT(ty);
-        if (ty)
-            result->insert(*ty);
+    AstExprCall* call = left->as<AstExprCall>();
+    AstExprConstantString* string = right->as<AstExprConstantString>();
+    if (!call || !string)
+        return std::nullopt;
 
-        return true;
-    }
-};
+    AstExprGlobal* callee = call->func->as<AstExprGlobal>();
+    if (!callee)
+        return std::nullopt;
 
-void findUniqueTypes(NotNull<DenseHashSet<TypeId>> uniqueTypes, AstExpr* expr, NotNull<const DenseHashMap<const AstExpr*, TypeId>> astTypes)
-{
-    AstExprTableFinder finder{uniqueTypes, astTypes};
-    expr->visit(&finder);
-}
+    if (callee->name != "type" && callee->name != "typeof")
+        return std::nullopt;
 
-template<typename Iter>
-void findUniqueTypes(
-    NotNull<DenseHashSet<TypeId>> uniqueTypes,
-    Iter startIt,
-    Iter endIt,
-    NotNull<const DenseHashMap<const AstExpr*, TypeId>> astTypes
-)
-{
-    while (startIt != endIt)
-    {
-        AstExpr* expr = *startIt;
-        if (expr->is<AstExprTable>())
-            findUniqueTypes(uniqueTypes, expr, astTypes);
-        ++startIt;
-    }
-}
+    if (call->args.size != 1)
+        return std::nullopt;
 
-
-void findUniqueTypes(
-    NotNull<DenseHashSet<TypeId>> uniqueTypes,
-    AstArray<AstExpr*> exprs,
-    NotNull<const DenseHashMap<const AstExpr*, TypeId>> astTypes
-)
-{
-    findUniqueTypes(uniqueTypes, exprs.begin(), exprs.end(), astTypes);
-}
-
-void findUniqueTypes(
-    NotNull<DenseHashSet<TypeId>> uniqueTypes,
-    const std::vector<AstExpr*>& exprs,
-    NotNull<const DenseHashMap<const AstExpr*, TypeId>> astTypes
-)
-{
-    findUniqueTypes(uniqueTypes, exprs.begin(), exprs.end(), astTypes);
+    return TypeGuard{
+        /*isTypeof*/ callee->name == "typeof",
+        /*target*/ call->args.data[0],
+        /*type*/ std::string(string->value.data, string->value.size),
+    };
 }
 
 } // namespace Luau

@@ -20,9 +20,6 @@
 // currently, controls serialization, deserialization, and `type.copy`
 LUAU_DYNAMIC_FASTINTVARIABLE(LuauTypeFunctionSerdeIterationLimit, 100'000);
 
-LUAU_FASTFLAG(LuauTypeFunctionStructuredErrors)
-LUAU_FASTFLAG(LuauTypeFunctionSerializeArgNames)
-
 namespace Luau
 {
 
@@ -84,9 +81,7 @@ public:
 private:
     bool hasErrors() const
     {
-        if (FFlag::LuauTypeFunctionStructuredErrors)
-            return !state->errors.empty();
-        return state->errors_DEPRECATED.size() != 0;
+        return !state->errors.empty();
     }
 
     bool hasExceededIterationLimit() const
@@ -164,9 +159,6 @@ private:
             case PrimitiveType::Number:
                 target = typeFunctionRuntime->typeArena.allocate(TypeFunctionPrimitiveType(TypeFunctionPrimitiveType::Number));
                 break;
-            case PrimitiveType::Integer:
-                target = typeFunctionRuntime->typeArena.allocate(TypeFunctionPrimitiveType(TypeFunctionPrimitiveType::Integer));
-                break;
             case PrimitiveType::String:
                 target = typeFunctionRuntime->typeArena.allocate(TypeFunctionPrimitiveType(TypeFunctionPrimitiveType::String));
                 break;
@@ -179,12 +171,7 @@ private:
             case PrimitiveType::Function:
             case PrimitiveType::Table:
             default:
-                if (FFlag::LuauTypeFunctionStructuredErrors)
-                    state->errors.emplace_back(Location{}, UnsupportedType{ty});
-                else
-                    state->errors_DEPRECATED.push_back(
-                        format("Argument of primitive type %s is not currently serializable by type functions", toString(ty).c_str())
-                    );
+                state->errors.emplace_back(Location{}, UnsupportedType{ty});
             }
         }
         else if (get<UnknownType>(ty))
@@ -201,12 +188,7 @@ private:
                 target = typeFunctionRuntime->typeArena.allocate(TypeFunctionSingletonType{TypeFunctionStringSingleton{ss->value}});
             else
             {
-                if (FFlag::LuauTypeFunctionStructuredErrors)
-                    state->errors.emplace_back(Location{}, UnsupportedType{ty});
-                else
-                    state->errors_DEPRECATED.push_back(
-                        format("Argument of singleton type %s is not currently serializable by type functions", toString(ty).c_str())
-                    );
+                state->errors.emplace_back(Location{}, UnsupportedType{ty});
             }
         }
         else if (get<UnionType>(ty))
@@ -241,12 +223,7 @@ private:
         }
         else
         {
-            if (FFlag::LuauTypeFunctionStructuredErrors)
-                state->errors.emplace_back(Location{}, UnsupportedType{ty});
-            else
-                state->errors_DEPRECATED.push_back(
-                    format("Argument of type %s is not currently serializable by type functions", toString(ty).c_str())
-                );
+            state->errors.emplace_back(Location{}, UnsupportedType{ty});
         }
 
         types[ty] = target;
@@ -278,12 +255,7 @@ private:
         }
         else
         {
-            if (FFlag::LuauTypeFunctionStructuredErrors)
-                state->errors.emplace_back(Location{}, UnsupportedTypePack{tp});
-            else
-                state->errors_DEPRECATED.push_back(
-                    format("Argument of type pack %s is not currently serializable by type functions", toString(tp).c_str())
-                );
+            state->errors.emplace_back(Location{}, UnsupportedTypePack{tp});
         }
 
         packs[tp] = target;
@@ -322,12 +294,7 @@ private:
         else
         {
             // Either this or ty and tfti do not represent the same type
-            if (FFlag::LuauTypeFunctionStructuredErrors)
-                state->errors.emplace_back(Location{}, UnsupportedType{ty});
-            else
-                state->errors_DEPRECATED.push_back(
-                    format("Argument of type %s is not currently serializable by type functions", toString(ty).c_str())
-                );
+            state->errors.emplace_back(Location{}, UnsupportedType{ty});
         }
     }
 
@@ -342,10 +309,7 @@ private:
         else
         {
             // Either this or tp and tftp do not represent the same type
-            if (FFlag::LuauTypeFunctionStructuredErrors)
-                state->errors.emplace_back(Location{}, UnsupportedTypePack{tp});
-            else
-                state->errors_DEPRECATED.push_back(format("Type functions do not currently support types of the form '%s'", toString(tp).c_str()));
+            state->errors.emplace_back(Location{}, UnsupportedTypePack{tp});
         }
     }
 
@@ -417,7 +381,11 @@ private:
         }
 
         if (t1->indexer)
-            t2->indexer = TypeFunctionTableIndexer(shallowSerialize(t1->indexer->indexType), shallowSerialize(t1->indexer->indexResultType));
+        {
+            t2->indexer = TypeFunctionTableIndexer(
+                shallowSerialize(t1->indexer->indexType), shallowSerialize(t1->indexer->indexResultType), t1->indexer->isReadOnly
+            );
+        }
     }
 
     void serializeChildren(const MetatableType* m1, TypeFunctionTableType* m2)
@@ -442,16 +410,13 @@ private:
         f2->argTypes = shallowSerialize(f1->argTypes);
         f2->retTypes = shallowSerialize(f1->retTypes);
 
-        if (FFlag::LuauTypeFunctionSerializeArgNames)
+        f2->argNames.reserve(f1->argNames.size());
+        for (const auto& argName : f1->argNames)
         {
-            f2->argNames.reserve(f1->argNames.size());
-            for (const auto& argName : f1->argNames)
-            {
-                if (argName)
-                    f2->argNames.emplace_back(argName->name);
-                else
-                    f2->argNames.emplace_back();
-            }
+            if (argName)
+                f2->argNames.emplace_back(argName->name);
+            else
+                f2->argNames.emplace_back();
         }
     }
 
@@ -631,17 +596,12 @@ private:
 
     bool hasErrors() const
     {
-        if (FFlag::LuauTypeFunctionStructuredErrors)
-            return !state->errors.empty();
-        return state->errors_DEPRECATED.size() != 0;
+        return !state->errors.empty();
     }
 
     void pushRuntimeError(std::string message)
     {
-        if (FFlag::LuauTypeFunctionStructuredErrors)
-            state->errors.emplace_back(Location{}, RuntimeError{std::move(message)});
-        else
-            state->errors_DEPRECATED.push_back(std::move(message));
+        state->errors.emplace_back(Location{}, RuntimeError{std::move(message)});
     }
 
     void run()
@@ -730,9 +690,6 @@ private:
                 break;
             case TypeFunctionPrimitiveType::Type::Number:
                 target = state->ctx->builtins->numberType;
-                break;
-            case TypeFunctionPrimitiveType::Type::Integer:
-                target = state->ctx->builtins->integerType;
                 break;
             case TypeFunctionPrimitiveType::Type::String:
                 target = state->ctx->builtins->stringType;
@@ -975,7 +932,7 @@ private:
         }
 
         if (t2->indexer.has_value())
-            t1->indexer = TableIndexer(shallowDeserialize(t2->indexer->keyType), shallowDeserialize(t2->indexer->valueType));
+            t1->indexer = TableIndexer(shallowDeserialize(t2->indexer->keyType), shallowDeserialize(t2->indexer->valueType), t2->indexer->isReadOnly);
     }
 
     void deserializeChildren(TypeFunctionTableType* m2, MetatableType* m1)
@@ -1060,16 +1017,13 @@ private:
         if (f2->retTypes)
             f1->retTypes = shallowDeserialize(f2->retTypes);
 
-        if (FFlag::LuauTypeFunctionSerializeArgNames)
+        f1->argNames.reserve(f2->argNames.size());
+        for (const auto& name : f2->argNames)
         {
-            f1->argNames.reserve(f2->argNames.size());
-            for (const auto& name : f2->argNames)
-            {
-                if (name)
-                    f1->argNames.emplace_back(FunctionArgument{*name, {}});
-                else
-                    f1->argNames.emplace_back();
-            }
+            if (name)
+                f1->argNames.emplace_back(FunctionArgument{*name, {}});
+            else
+                f1->argNames.emplace_back();
         }
     }
 
